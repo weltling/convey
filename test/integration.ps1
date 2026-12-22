@@ -539,6 +539,38 @@ function Test-Relay {
         Stop-Proc $p
     }
 }
+
+function Test-RelayPipe {
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    $port = $listener.Server.LocalEndPoint.Port
+    $pipeName = "conveytest_" + ([guid]::NewGuid().ToString('N').Substring(0, 8))
+    $pipe = [System.IO.Pipes.NamedPipeClientStream]::new('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut)
+    $p = $null
+    try {
+        $p = Start-Process -FilePath $Convey `
+            -ArgumentList '--relay', "pipe-listen:\\.\pipe\$pipeName", "tcp:127.0.0.1:$port" `
+            -PassThru -NoNewWindow
+        $pipe.Connect(5000)
+        $pending = $listener.AcceptTcpClientAsync()
+        if (-not $pending.Wait(3000)) { Assert-Equal 'accepted' 'timeout' 'pipe relay: TCP endpoint connected'; return }
+        try {
+            $tcp = $pending.Result.GetStream()
+            $sent = [System.Text.Encoding]::ASCII.GetBytes('pipe-to-tcp')
+            $pipe.Write($sent, 0, $sent.Length)
+            Assert-Equal 'pipe-to-tcp' (Read-Text $tcp 256 3000) 'pipe relay: pipe -> TCP'
+            $recv = [System.Text.Encoding]::ASCII.GetBytes('tcp-to-pipe')
+            $tcp.Write($recv, 0, $recv.Length)
+            Assert-Equal 'tcp-to-pipe' (Read-Text $pipe 256 3000) 'pipe relay: TCP -> pipe'
+        } finally {
+            $pending.Result.Dispose()
+        }
+    } finally {
+        $pipe.Dispose()
+        Stop-Proc $p
+        $listener.Stop()
+    }
+}
 #endregion
 
 #region Reconnect
@@ -1169,6 +1201,7 @@ $tests = @(
     'Test-UnixRoundTrip'
     'Test-Bridge'
     'Test-Relay'
+    'Test-RelayPipe'
     'Test-TcpClientReconnect'
     'Test-ReconnectStatus'
     'Test-ConsoleReconnect'

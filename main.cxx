@@ -1271,6 +1271,32 @@ struct convey_endpoint {
 	std::string unix_path;
 };
 
+static HANDLE convey_create_pipe_server(const std::string& name)
+{/*{{{*/
+	return CreateNamedPipe(name.c_str(),
+		PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+		PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+		1, BUF_SIZE, BUF_SIZE, 0, nullptr);
+}/*}}}*/
+
+static bool convey_accept_pipe_client(HANDLE h, DWORD& err)
+{/*{{{*/
+	OVERLAPPED ov = {};
+	ov.hEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	if (!ov.hEvent) {
+		err = GetLastError();
+		return false;
+	}
+	bool connected = ConnectNamedPipe(h, &ov);
+	if (!connected) {
+		err = GetLastError();
+		DWORD ignored = 0;
+		connected = ERROR_PIPE_CONNECTED == err || convey_get_ov_result(h, &ov, &ignored, connected, err);
+	}
+	CloseHandle(ov.hEvent);
+	return connected;
+}/*}}}*/
+
 // Open any supported endpoint spec into a handle. Servers block until a peer
 // arrives. Serial endpoints open with their current port settings.
 static bool convey_open_endpoint(convey_endpoint& ep, DWORD& err)
@@ -1311,30 +1337,12 @@ static bool convey_open_endpoint(convey_endpoint& ep, DWORD& err)
 		return true;
 	}
 	case convey_tp_pipe_server: {
-		HANDLE p = CreateNamedPipe(ts.host.c_str(),
-			PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-			PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-			1, BUF_SIZE, BUF_SIZE, 0, nullptr);
+		HANDLE p = convey_create_pipe_server(ts.host);
 		if (INVALID_HANDLE_VALUE == p) {
 			err = GetLastError();
 			return false;
 		}
-		OVERLAPPED ov;
-		memset(&ov, 0, sizeof ov);
-		ov.hEvent = CreateEvent(nullptr, true, false, nullptr);
-		BOOL connected = ConnectNamedPipe(p, &ov);
-		DWORD cer = GetLastError();
-		if (!connected) {
-			if (ERROR_IO_PENDING == cer) {
-				WaitForSingleObject(ov.hEvent, INFINITE);
-				connected = TRUE;
-			} else if (ERROR_PIPE_CONNECTED == cer) {
-				connected = TRUE;
-			}
-		}
-		CloseHandle(ov.hEvent);
-		if (!connected) {
-			err = cer;
+		if (!convey_accept_pipe_client(p, err)) {
 			CloseHandle(p);
 			return false;
 		}
@@ -1559,10 +1567,7 @@ static convey_setup_status convey_connect(int argc, char **argv)
 	}
 
 	if (conf.bridge) {
-		bpipe = CreateNamedPipe(conf.bridge_pipe_name.c_str(),
-			PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-			PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-			1, BUF_SIZE, BUF_SIZE, 0, nullptr);
+		bpipe = convey_create_pipe_server(conf.bridge_pipe_name);
 		if (INVALID_HANDLE_VALUE == bpipe) {
 			convey_error();
 			convey_shutdown();
@@ -1573,22 +1578,8 @@ static convey_setup_status convey_connect(int argc, char **argv)
 			std::cout << "Waiting for a client on '" << conf.bridge_pipe_name << "'" << std::endl;
 		}
 
-		OVERLAPPED ov;
-		memset(&ov, 0, sizeof ov);
-		ov.hEvent = CreateEvent(nullptr, true, false, nullptr);
-		BOOL connected = ConnectNamedPipe(bpipe, &ov);
-		DWORD cer = GetLastError();
-		if (!connected) {
-			if (ERROR_IO_PENDING == cer) {
-				WaitForSingleObject(ov.hEvent, INFINITE);
-				connected = TRUE;
-			} else if (ERROR_PIPE_CONNECTED == cer) {
-				connected = TRUE;
-			}
-		}
-		CloseHandle(ov.hEvent);
-		if (!connected) {
-			convey_error(cer);
+		if (!convey_accept_pipe_client(bpipe, rc)) {
+			convey_error(rc);
 			convey_shutdown();
 			return convey_setup_exit_err;
 		}
