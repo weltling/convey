@@ -1705,6 +1705,57 @@ static bool convey_write_pipe(HANDLE h, const char* buf, DWORD* bytes, HANDLE e,
 	return true;
 }
 
+static bool convey_console_can_send(const char* action)
+{/*{{{*/
+	if (!conf.read_only) {
+		return true;
+	}
+	if (action) {
+		std::cerr << "\r\nconvey: cannot " << action << " in read only mode\r\n";
+	}
+	return false;
+}/*}}}*/
+
+static bool convey_send_console(const char* buf, DWORD bytes, HANDLE e = nullptr, const char* action = nullptr)
+{/*{{{*/
+	if (!convey_console_can_send(action)) {
+		return false;
+	}
+	HANDLE target = pipe;
+	if (shutting_down || INVALID_HANDLE_VALUE == target) {
+		if (action) {
+			std::cerr << "\r\nconvey: cannot " << action << ": not connected\r\n";
+		}
+		return false;
+	}
+
+	bool own_event = !e;
+	if (own_event) {
+		e = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+		if (!e) {
+			convey_error();
+			return false;
+		}
+	}
+	DWORD sent = bytes, er = 0;
+	bool ok = convey_write_pipe(target, buf, &sent, e, er);
+	if (own_event) {
+		CloseHandle(e);
+	}
+	convey_log_sent(buf, sent);
+
+	if (!ok || sent != bytes) {
+		if (action) {
+			std::cerr << "\r\nconvey: could not " << action << "\r\n";
+		}
+		if (!is_error && convey_report_io_error()) {
+			convey_error(ok ? ERROR_WRITE_FAULT : er);
+		}
+		return false;
+	}
+	return true;
+}/*}}}*/
+
 static void convey_stamp_lines(const char* buf, DWORD bytes, bool& at_line_start, std::string& out)
 {/*{{{*/
 	for (DWORD i = 0; i < bytes; ++i) {
@@ -1805,6 +1856,9 @@ static bool convey_read_console(HANDLE h, char* buf, DWORD cap, DWORD* bytes)
 // Stream a file to the target, optionally pacing per line, console side only.
 static bool convey_send_file(const std::string& path)
 {/*{{{*/
+	if (!convey_console_can_send("send a file")) {
+		return false;
+	}
 	if (INVALID_HANDLE_VALUE == pipe) {
 		std::cerr << "\r\nconvey: not connected\r\n";
 		return false;
@@ -1825,27 +1879,27 @@ static bool convey_send_file(const std::string& path)
 	std::string enc = convey_encode_eol(data.data(), static_cast<DWORD>(data.size()), conf.eol, conf.no_xterm);
 
 	HANDLE ev = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	if (!ev) {
+		convey_error();
+		return false;
+	}
 	size_t off = 0, total = enc.size();
-	DWORD er = 0;
 	bool ok = true;
 	while (off < total) {
-		size_t end;
+		size_t count = (total - off < BUF_SIZE) ? total - off : BUF_SIZE;
 		if (conf.send_delay > 0) {
-			size_t nl = enc.find('\n', off);
-			end = (std::string::npos == nl) ? total : nl + 1;
-		} else {
-			end = off + BUF_SIZE;
-			if (end > total) {
-				end = total;
+			const char* start = enc.data() + off;
+			const char* nl = static_cast<const char*>(memchr(start, '\n', count));
+			if (nl) {
+				count = nl - start + 1;
 			}
 		}
-		DWORD n = static_cast<DWORD>(end - off);
-		if (!convey_write_pipe(pipe, enc.data() + off, &n, ev, er)) {
+		if (!convey_send_console(enc.data() + off, static_cast<DWORD>(count), ev)) {
 			ok = false;
 			break;
 		}
-		off += n;
-		if (conf.send_delay > 0) {
+		off += count;
+		if (conf.send_delay > 0 && ('\n' == enc[off - 1] || off == total)) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(conf.send_delay));
 		}
 	}
@@ -1905,6 +1959,18 @@ static void convey_echo_local(const char* buf, DWORD bytes)
 	WriteFile(out, e.data(), static_cast<DWORD>(e.size()), &w, nullptr);
 }/*}}}*/
 
+static void convey_send_input(const char* buf, DWORD bytes)
+{/*{{{*/
+	if (!bytes || conf.read_only || is_error || shutting_down || INVALID_HANDLE_VALUE == pipe) {
+		return;
+	}
+	convey_echo_local(buf, bytes);
+	std::string s = convey_encode_eol(buf, bytes, conf.eol, conf.no_xterm);
+	if (!s.empty() && !convey_send_console(s.data(), static_cast<DWORD>(s.size()), e_pipe_w)) {
+		convey_console_fail();
+	}
+}/*}}}*/
+
 static void convey_quit(int code)
 {/*{{{*/
 	restart_on_exit = false;
@@ -1942,11 +2008,10 @@ static void convey_expect_feed(const char* buf, DWORD bytes)
 	accum.append(buf, bytes);
 	if (std::regex_search(accum, expect_steps[expect_idx].re)) {
 		const std::string& reply = expect_steps[expect_idx].reply;
-		if (!reply.empty() && INVALID_HANDLE_VALUE != pipe) {
-			HANDLE ev = CreateEvent(nullptr, TRUE, FALSE, nullptr);
-			DWORD n = static_cast<DWORD>(reply.size()), er = 0;
-			convey_write_pipe(pipe, reply.data(), &n, ev, er);
-			CloseHandle(ev);
+		if (!reply.empty() && !convey_send_console(reply.data(), static_cast<DWORD>(reply.size()), nullptr, "send an expect reply")
+				&& !conf.read_only) {
+			convey_console_fail();
+			return;
 		}
 		++expect_idx;
 		accum.clear();
@@ -2060,6 +2125,9 @@ static void convey_do_command(char cmd)
 		}
 		break;
 	case 'x':
+		if (!convey_console_can_send("send a file")) {
+			break;
+		}
 		if (is_console) {
 			std::string path;
 			if (convey_prompt_line("send file: ", path)) {
@@ -2141,7 +2209,7 @@ static convey_setup_status convey_startup(int argc, char **argv)
 				static bool esc_pending = false;
 				while (true) {
 					char buf[BUF_SIZE];
-					DWORD bytes{0}, er{0};
+					DWORD bytes{0};
 
 					if (!convey_read_console(in, buf, sizeof buf, &bytes)) {
 						return;
@@ -2153,13 +2221,8 @@ static convey_setup_status convey_startup(int argc, char **argv)
 						convey_do_command(cmds[k]);
 					}
 
-					if (bytes && !conf.read_only && INVALID_HANDLE_VALUE != pipe) {
-						convey_echo_local(buf, bytes);
-						std::string s = convey_encode_eol(buf, bytes, conf.eol, conf.no_xterm);
-						convey_log_sent(s.data(), static_cast<DWORD>(s.size()));
-						DWORD w = static_cast<DWORD>(s.size());
-						convey_write_pipe(pipe, s.data(), &w, e_pipe_w, er);
-					} else if (0 == bytes) {
+					convey_send_input(buf, bytes);
+					if (0 == bytes) {
 						std::this_thread::sleep_for(std::chrono::milliseconds(3));
 					}
 				}
@@ -2319,11 +2382,8 @@ restart:
 		std::thread([path]() { convey_send_file(path); }).detach();
 	}
 
-	if (!conf.bridge && !conf.read_only && !conf.send_init.empty()) {
-		HANDLE ev = CreateEvent(nullptr, TRUE, FALSE, nullptr);
-		DWORD n = static_cast<DWORD>(conf.send_init.size()), er = 0;
-		convey_write_pipe(pipe, conf.send_init.data(), &n, ev, er);
-		CloseHandle(ev);
+	if (!conf.bridge && !conf.send_init.empty()) {
+		convey_send_console(conf.send_init.data(), static_cast<DWORD>(conf.send_init.size()), nullptr, "send the init string");
 	}
 
 	if (conf.bridge) {
@@ -2445,20 +2505,8 @@ restart:
 				convey_do_command(cmds[k]);
 			}
 
-			if (bytes && !conf.read_only) {
-				convey_echo_local(buf, bytes);
-				std::string s = convey_encode_eol(buf, bytes, conf.eol, conf.no_xterm);
-				DWORD w = static_cast<DWORD>(s.size());
-				convey_log_sent(s.data(), w);
-				rc = convey_write_pipe(pipe, s.data(), &w, e_pipe_w, er);
-				if (!rc) {
-					if (!is_error && convey_report_io_error()) {
-						convey_error(er);
-					}
-					convey_console_fail();
-					return;
-				}
-			} else {
+			convey_send_input(buf, bytes);
+			if (!bytes || conf.read_only) {
 				std::this_thread::sleep_for(std::chrono::milliseconds(3));
 			}
 		}

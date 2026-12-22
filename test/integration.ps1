@@ -134,9 +134,10 @@ function Test-SendFile {
     [System.IO.File]::WriteAllText($sf, "line1`nline2`n")
     $inFile = [System.IO.Path]::GetTempFileName()
     $outFile = [System.IO.Path]::GetTempFileName()
+    $sendLog = [System.IO.Path]::GetTempFileName()
 
     $p = Start-Process -FilePath $Convey `
-        -ArgumentList "tcp-listen:$port", "--no-xterm", "--send-file", $sf, "--send-delay", "5" `
+        -ArgumentList "tcp-listen:$port", "--no-xterm", "--send-file", $sf, "--send-delay", "5", "--crlf", "--log-send", $sendLog `
         -RedirectStandardInput $inFile -RedirectStandardOutput $outFile -PassThru -NoNewWindow
     try {
         Start-Sleep -Milliseconds 600
@@ -147,9 +148,11 @@ function Test-SendFile {
         $client.Close()
     } finally {
         Stop-Proc $p
+        $null = $p.WaitForExit(3000)
     }
-    Assert-Equal "line1`nline2`n" $got '--send-file streams the file to the target'
-    Remove-Item $sf, $inFile, $outFile -ErrorAction SilentlyContinue
+    Assert-Equal "line1`r`nline2`r`n" $got '--send-file streams the file with the chosen line endings'
+    Assert-Equal $got ([System.IO.File]::ReadAllText($sendLog)) '--log-send captures the file bytes sent'
+    Remove-Item $sf, $inFile, $outFile, $sendLog -ErrorAction SilentlyContinue
 }
 
 function Test-SendInit {
@@ -157,9 +160,10 @@ function Test-SendInit {
     $port = Get-FreePort
     $inFile = [System.IO.Path]::GetTempFileName()
     $outFile = [System.IO.Path]::GetTempFileName()
+    $sendLog = [System.IO.Path]::GetTempFileName()
 
     $p = Start-Process -FilePath $Convey `
-        -ArgumentList "tcp-listen:$port", "--no-xterm", "--send-init", "hi\r\n" `
+        -ArgumentList "tcp-listen:$port", "--no-xterm", "--send-init", "hi\r\n", "--log-send", $sendLog `
         -RedirectStandardInput $inFile -RedirectStandardOutput $outFile -PassThru -NoNewWindow
     try {
         Start-Sleep -Milliseconds 600
@@ -170,9 +174,11 @@ function Test-SendInit {
         $client.Close()
     } finally {
         Stop-Proc $p
+        $null = $p.WaitForExit(3000)
     }
     Assert-Equal "hi`r`n" $got '--send-init sends the decoded string on connect'
-    Remove-Item $inFile, $outFile -ErrorAction SilentlyContinue
+    Assert-Equal $got ([System.IO.File]::ReadAllText($sendLog)) '--log-send captures the init string'
+    Remove-Item $inFile, $outFile, $sendLog -ErrorAction SilentlyContinue
 }
 
 function Test-Expect {
@@ -227,9 +233,10 @@ function Test-ExpectTimeout {
 function Test-ExpectReply {
     # --expect waits for a pattern and sends the paired --reply, then continues
     $port = Get-FreePort
+    $sendLog = [System.IO.Path]::GetTempFileName()
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $Convey
-    $psi.Arguments = "tcp-listen:$port --no-xterm --expect login: --reply root\r"
+    $psi.Arguments = "tcp-listen:$port --no-xterm --expect login: --reply root\r --log-send `"$sendLog`""
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
@@ -244,9 +251,13 @@ function Test-ExpectReply {
         $got = Read-Text $s 16 3000
         Assert-Equal "root`r" $got '--expect sends the reply on match'
         $client.Close()
+        $null = $proc.WaitForExit(3000)
     } finally {
         Stop-Proc $proc
+        $null = $proc.WaitForExit(3000)
     }
+    Assert-Equal "root`r" ([System.IO.File]::ReadAllText($sendLog)) '--log-send captures the expect reply'
+    Remove-Item $sendLog -ErrorAction SilentlyContinue
 }
 
 function Test-TcpListenRoundTrip {
@@ -512,35 +523,35 @@ function Test-ReconnectStatus {
 
 #region Console
 function Test-ReadOnly {
-    # read only suppresses stdin to endpoint but still displays received bytes.
+    # Read only suppresses both stdin and automatic sends.
     $port = Get-FreePort
     $recv = "rx-" + ([guid]::NewGuid().ToString('N').Substring(0, 8))
     $inFile = [System.IO.Path]::GetTempFileName()
     $outFile = [System.IO.Path]::GetTempFileName()
+    $errFile = [System.IO.Path]::GetTempFileName()
     [System.IO.File]::WriteAllText($inFile, "should-not-be-sent")
 
     $p = Start-Process -FilePath $Convey `
-        -ArgumentList "tcp-listen:$port", "--no-xterm", "--read-only" `
-        -RedirectStandardInput $inFile -RedirectStandardOutput $outFile -PassThru -NoNewWindow
+        -ArgumentList "tcp-listen:$port", "--no-xterm", "--read-only", "--send-file", $inFile, "--send-init", "init", "--expect", $recv, "--reply", "reply" `
+        -RedirectStandardInput $inFile -RedirectStandardOutput $outFile -RedirectStandardError $errFile -PassThru -NoNewWindow
     try {
         Start-Sleep -Milliseconds 600
         $client = [System.Net.Sockets.TcpClient]::new()
         $client.Connect('127.0.0.1', $port)
         $s = $client.GetStream()
-        # Nothing typed should reach the socket here.
-        $leaked = Read-Text $s 256 1200
-        Assert-Equal '' ([string]$leaked) 'read only stdin not forwarded to endpoint'
-        # The receive direction still works.
         $b = [System.Text.Encoding]::ASCII.GetBytes($recv)
         $s.Write($b, 0, $b.Length); $s.Flush()
-        Start-Sleep -Milliseconds 500
+        $leaked = Read-Text $s 256 1200
+        Assert-Equal '' ([string]$leaked) 'read only blocks stdin, file sends, init and replies'
         $client.Close()
     } finally {
         Stop-Proc $p
     }
     Start-Sleep -Milliseconds 200
     Assert-Equal $recv ([System.IO.File]::ReadAllText($outFile).Trim()) 'read only received bytes still reach stdout'
-    Remove-Item $inFile, $outFile -ErrorAction SilentlyContinue
+    $err = [System.IO.File]::ReadAllText($errFile)
+    Assert-Equal $true $err.Contains('expect sequence complete') 'read only still matches the expected pattern'
+    Remove-Item $inFile, $outFile, $errFile -ErrorAction SilentlyContinue
 }
 
 function Test-LocalEcho {
