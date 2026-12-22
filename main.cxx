@@ -85,6 +85,7 @@ static size_t expect_idx = 0;
 static std::atomic<bool> expect_done{false};
 static bool restart_on_exit = false;
 static bool is_reconnect = false;
+static SRWLOCK shutdown_lock = SRWLOCK_INIT;
 static SOCKET listen_sock{INVALID_SOCKET};
 static HANDLE stdin_thread{INVALID_HANDLE_VALUE};
 static HANDLE log_handle{INVALID_HANDLE_VALUE};
@@ -1631,7 +1632,7 @@ static convey_setup_status convey_connect(int argc, char **argv)
 		h = INVALID_HANDLE_VALUE; \
 	} \
 } while (0)
-static void convey_shutdown(void)
+static void convey_close_connection(void)
 {/*{{{*/
 	shutting_down = true;
 
@@ -1659,6 +1660,13 @@ static void convey_shutdown(void)
 }
 #undef CLOSE_HANDLE
 /*}}}*/
+
+static void convey_shutdown(void)
+{/*{{{*/
+	AcquireSRWLockExclusive(&shutdown_lock);
+	convey_close_connection();
+	ReleaseSRWLockExclusive(&shutdown_lock);
+}/*}}}*/
 
 #define OV_E(e) { 0, 0, {{0, 0}}, e }
 static bool convey_read_pipe(HANDLE h, char (& buf)[BUF_SIZE], DWORD* bytes, HANDLE e, DWORD& er)
@@ -1973,8 +1981,8 @@ static void convey_send_input(const char* buf, DWORD bytes)
 
 static void convey_quit(int code)
 {/*{{{*/
-	restart_on_exit = false;
-	convey_shutdown();
+	AcquireSRWLockExclusive(&shutdown_lock);
+	convey_close_connection();
 	convey_final_cleanup();
 	ExitProcess(static_cast<UINT>(code));
 }/*}}}*/
@@ -2325,11 +2333,8 @@ static int convey_run_relay(void)
 	return is_error ? 1 : 0;
 }/*}}}*/
 
-int main(int argc, char** argv)
+static int convey_run(int argc, char** argv)
 {/*{{{*/
-
-	atexit(convey_final_cleanup);
-
 	switch (convey_startup(argc, argv)) {
 		case convey_setup_ok:
 			break;
@@ -2591,6 +2596,15 @@ restart:
 	}
 
 	return 0;
+}/*}}}*/
+
+int main(int argc, char** argv)
+{/*{{{*/
+	atexit(convey_final_cleanup);
+	int code = convey_run(argc, argv);
+	// A quit from another thread owns teardown and its exit code.
+	AcquireSRWLockExclusive(&shutdown_lock);
+	return code;
 }/*}}}*/
 #endif
 
