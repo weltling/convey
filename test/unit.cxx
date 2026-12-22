@@ -155,20 +155,14 @@ int main()
 	}
 
 	{
-		char rec[16];
-		DWORD n = convey_log_session_record(rec, "hi", 2, true);
-		EXPECT(n == 4);
-		EXPECT(rec[0] == '>');
-		EXPECT(rec[1] == ' ');
-		EXPECT(rec[2] == 'h');
-		EXPECT(rec[3] == 'i');
-	}
-	{
-		char rec[16];
-		DWORD n = convey_log_session_record(rec, "x", 1, false);
-		EXPECT(n == 3);
-		EXPECT(rec[0] == '<');
-		EXPECT(rec[2] == 'x');
+		std::string input;
+		for (size_t i = 0; i < BUF_SIZE / 2; ++i) {
+			input += "x\n";
+		}
+		std::string encoded = convey_encode_eol(input.data(), static_cast<DWORD>(input.size()), convey_eol_crlf, false);
+		EXPECT(encoded.size() > BUF_SIZE);
+		EXPECT(convey_log_session_record(encoded.data(), static_cast<DWORD>(encoded.size()), true) == "> " + encoded);
+		EXPECT(convey_log_session_record("x\0y", 3, false) == std::string("< x\0y", 5));
 	}
 	{
 		// timestamps prefix each line and preserve the payload

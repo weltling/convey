@@ -1028,12 +1028,11 @@ static void convey_log_to(HANDLE h, const char* buf, DWORD bytes)
 	}
 }/*}}}*/
 
-static DWORD convey_log_session_record(char* out, const char* buf, DWORD bytes, bool sent)
+static std::string convey_log_session_record(const char* buf, DWORD bytes, bool sent)
 {/*{{{*/
-	out[0] = sent ? '>' : '<';
-	out[1] = ' ';
-	memcpy(out + 2, buf, bytes);
-	return bytes + 2;
+	std::string out = sent ? "> " : "< ";
+	out.append(buf, bytes);
+	return out;
 }/*}}}*/
 
 static void convey_log_recv(const char* buf, DWORD bytes)
@@ -1043,8 +1042,8 @@ static void convey_log_recv(const char* buf, DWORD bytes)
 	}
 	convey_log_to(log_recv_handle, buf, bytes);
 	if (INVALID_HANDLE_VALUE != log_handle && bytes) {
-		char rec[BUF_SIZE + 2];
-		convey_log_to(log_handle, rec, convey_log_session_record(rec, buf, bytes, false));
+		std::string rec = convey_log_session_record(buf, bytes, false);
+		convey_log_to(log_handle, rec.data(), static_cast<DWORD>(rec.size()));
 	}
 }/*}}}*/
 
@@ -1055,8 +1054,8 @@ static void convey_log_sent(const char* buf, DWORD bytes)
 	}
 	convey_log_to(log_send_handle, buf, bytes);
 	if (INVALID_HANDLE_VALUE != log_handle && bytes) {
-		char rec[BUF_SIZE + 2];
-		convey_log_to(log_handle, rec, convey_log_session_record(rec, buf, bytes, true));
+		std::string rec = convey_log_session_record(buf, bytes, true);
+		convey_log_to(log_handle, rec.data(), static_cast<DWORD>(rec.size()));
 	}
 }/*}}}*/
 
