@@ -3,7 +3,8 @@
 # Drives the real convey.exe over loopback and checks byte round-trips.
 [CmdletBinding()]
 param(
-    [string]$Convey = (Join-Path $PSScriptRoot '..' | Join-Path -ChildPath 'convey.exe')
+    [string]$Convey = (Join-Path $PSScriptRoot '..' | Join-Path -ChildPath 'convey.exe'),
+    [string]$Filter = '*'
 )
 
 Set-StrictMode -Version Latest
@@ -47,8 +48,7 @@ function Read-Text($stream, $count, $ms) {
     return [System.Text.Encoding]::ASCII.GetString($buf, 0, $task.Result)
 }
 
-# Native helper: launch convey in its own process group and deliver a targeted
-# Ctrl+Break, so only convey receives it and never the test runner.
+# Native helpers isolate console input and target Ctrl+Break at convey.
 if (-not ([System.Management.Automation.PSTypeName]'ConveyCtrl').Type) {
     Add-Type -Namespace Convey -Name Ctrl -MemberDefinition @'
 [StructLayout(LayoutKind.Sequential)]
@@ -71,6 +71,112 @@ static extern IntPtr CreateFile(string name, uint access, uint share, ref SECURI
 [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
 [DllImport("kernel32.dll", SetLastError=true)] static extern bool CloseHandle(IntPtr h);
 [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateProcess(IntPtr h, uint code);
+
+[StructLayout(LayoutKind.Sequential)]
+struct COORD { public short x, y; }
+[StructLayout(LayoutKind.Sequential)]
+struct STARTUPINFOEX { public STARTUPINFO si; public IntPtr attributes; }
+
+[DllImport("kernel32.dll", SetLastError=true)]
+static extern bool CreatePipe(out Microsoft.Win32.SafeHandles.SafeFileHandle read, out Microsoft.Win32.SafeHandles.SafeFileHandle write, IntPtr attrs, uint size);
+[DllImport("kernel32.dll")] static extern int CreatePseudoConsole(COORD size, IntPtr input, IntPtr output, uint flags, out IntPtr console);
+[DllImport("kernel32.dll")] static extern void ClosePseudoConsole(IntPtr console);
+[DllImport("kernel32.dll", SetLastError=true)]
+static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
+[DllImport("kernel32.dll", SetLastError=true)]
+static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attr, IntPtr value, IntPtr size, IntPtr prev, IntPtr result);
+[DllImport("kernel32.dll")] static extern void DeleteProcThreadAttributeList(IntPtr list);
+[DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr GetStdHandle(int stream);
+[DllImport("kernel32.dll", SetLastError=true)] static extern bool SetStdHandle(int stream, IntPtr handle);
+[DllImport("kernel32.dll", EntryPoint="CreateProcessW", CharSet=CharSet.Unicode, SetLastError=true)]
+static extern bool CreateConsoleProcess(string app, System.Text.StringBuilder cmd, IntPtr pa, IntPtr ta,
+    bool inherit, uint flags, IntPtr env, string cwd, ref STARTUPINFOEX si, out PROCESS_INFORMATION pi);
+
+static PROCESS_INFORMATION StartConsoleProcess(string app, string args, IntPtr console)
+{
+    IntPtr size = IntPtr.Zero;
+    InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
+    IntPtr list = Marshal.AllocHGlobal(size);
+    bool initialized = false;
+    try {
+        initialized = InitializeProcThreadAttributeList(list, 1, 0, ref size);
+        if (!initialized ||
+            !UpdateProcThreadAttribute(list, 0, new IntPtr(0x00020016), console, new IntPtr(IntPtr.Size), IntPtr.Zero, IntPtr.Zero))
+            throw new System.ComponentModel.Win32Exception();
+
+        var si = new STARTUPINFOEX();
+        si.si.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+        si.attributes = list;
+        string shell = System.IO.Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        // Start from a known non-UTF-8 console code page.
+        var cmd = new System.Text.StringBuilder("cmd.exe /d /s /c \"chcp 437 >nul && \"" + app + "\" " + args + "\"");
+        // A redirected test runner must not supply its standard handles to the test console.
+        int[] streams = { -10, -11, -12 };
+        var saved = new IntPtr[streams.Length];
+        int changed = 0;
+        try {
+            for (; changed < streams.Length; ++changed) {
+                saved[changed] = GetStdHandle(streams[changed]);
+                if (!SetStdHandle(streams[changed], IntPtr.Zero))
+                    throw new System.ComponentModel.Win32Exception();
+            }
+            PROCESS_INFORMATION pi;
+            if (!CreateConsoleProcess(shell, cmd, IntPtr.Zero, IntPtr.Zero, false, 0x00080000, IntPtr.Zero, null, ref si, out pi))
+                throw new System.ComponentModel.Win32Exception();
+            CloseHandle(pi.hThread);
+            return pi;
+        } finally {
+            while (changed > 0) {
+                --changed;
+                SetStdHandle(streams[changed], saved[changed]);
+            }
+        }
+    } finally {
+        if (initialized) DeleteProcThreadAttributeList(list);
+        Marshal.FreeHGlobal(list);
+    }
+}
+
+public static int RunWithConsole(string app, string args, Action test, out string output)
+{
+    Microsoft.Win32.SafeHandles.SafeFileHandle inputRead, inputWrite, outputRead, outputWrite;
+    if (!CreatePipe(out inputRead, out inputWrite, IntPtr.Zero, 0))
+        throw new System.ComponentModel.Win32Exception();
+    using (inputRead)
+    using (inputWrite) {
+        if (!CreatePipe(out outputRead, out outputWrite, IntPtr.Zero, 0))
+            throw new System.ComponentModel.Win32Exception();
+        using (outputRead)
+        using (outputWrite)
+        using (var reader = new System.IO.FileStream(outputRead, System.IO.FileAccess.Read))
+        using (var captured = new System.IO.MemoryStream()) {
+            IntPtr console;
+            int hr = CreatePseudoConsole(new COORD { x = 120, y = 30 }, inputRead.DangerousGetHandle(), outputWrite.DangerousGetHandle(), 0, out console);
+            Marshal.ThrowExceptionForHR(hr);
+            var pi = new PROCESS_INFORMATION();
+            int result = -1;
+            var drain = reader.CopyToAsync(captured);
+            try {
+                pi = StartConsoleProcess(app, args, console);
+                inputRead.Dispose();
+                outputWrite.Dispose();
+                test();
+                uint code;
+                if (WaitForSingleObject(pi.hProcess, 3000) == 0 && GetExitCodeProcess(pi.hProcess, out code))
+                    result = (int)code;
+            } finally {
+                if (pi.hProcess != IntPtr.Zero) {
+                    if (WaitForSingleObject(pi.hProcess, 0) != 0) TerminateProcess(pi.hProcess, 1);
+                    CloseHandle(pi.hProcess);
+                }
+                ClosePseudoConsole(console);
+            }
+            if (!drain.Wait(3000)) throw new TimeoutException("Timed out draining the test console.");
+            output = System.Text.Encoding.UTF8.GetString(captured.ToArray());
+            return result;
+        }
+    }
+}
 
 public static int RunBreakExit(string app, string cmdline, string outFile, int startupMs, int waitMs)
 {
@@ -516,6 +622,52 @@ function Test-ReconnectStatus {
         }
     } finally {
         if (-not $proc.HasExited) { $proc.Kill() }
+        $listener.Stop()
+    }
+}
+
+function Test-ConsoleReconnect {
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $listener.Start()
+    $port = $listener.Server.LocalEndPoint.Port
+    $output = ''
+    $symbol = [char]0x03A9
+    try {
+        $exit = [Convey.Ctrl]::RunWithConsole($Convey, "tcp:127.0.0.1:$port --reconnect --send-init ready --expect before --reply ack --expect after --reply ack --exit-on DONE", {
+            $first = $listener.AcceptTcpClientAsync()
+            if (-not $first.Wait(10000)) { Assert-Equal 'accepted' 'timeout' 'console reconnect: first connection'; return }
+            try {
+                $stream = $first.Result.GetStream()
+                Assert-Equal 'ready' (Read-Text $stream 5 3000) 'console reconnect: first connection ready'
+                $data = [System.Text.Encoding]::UTF8.GetBytes("${symbol}before")
+                $stream.Write($data, 0, $data.Length)
+                Assert-Equal 'ack' (Read-Text $stream 3 3000) 'console reconnect: first sequence received'
+            } finally {
+                $first.Result.Dispose()
+            }
+
+            $second = $listener.AcceptTcpClientAsync()
+            if (-not $second.Wait(5000)) { Assert-Equal 'accepted' 'timeout' 'console reconnect: second connection'; return }
+            try {
+                $stream = $second.Result.GetStream()
+                Assert-Equal 'ready' (Read-Text $stream 5 3000) 'console reconnect: second connection ready'
+                $data = [System.Text.Encoding]::UTF8.GetBytes("${symbol}after")
+                $stream.Write($data, 0, $data.Length)
+                Assert-Equal 'ack' (Read-Text $stream 3 3000) 'console reconnect: second sequence received'
+                $done = [System.Text.Encoding]::ASCII.GetBytes('DONE')
+                $stream.Write($done, 0, $done.Length)
+            } finally {
+                $second.Result.Dispose()
+            }
+        }, [ref]$output)
+        Assert-Equal 0 $exit 'console reconnect: exits normally'
+        Assert-Equal $true $output.Contains("${symbol}before") 'console reconnect: UTF-8 output on first connection'
+        $utf8Kept = $output.Contains("${symbol}after")
+        Assert-Equal $true $utf8Kept 'console reconnect: UTF-8 output after reconnect'
+        if (!$utf8Kept) { Write-Host $output.Replace([string][char]27, '<ESC>') }
+    } catch [System.EntryPointNotFoundException] {
+        Write-Host 'SKIP: console reconnect requires ConPTY.'
+    } finally {
         $listener.Stop()
     }
 }
@@ -1019,6 +1171,7 @@ $tests = @(
     'Test-Relay'
     'Test-TcpClientReconnect'
     'Test-ReconnectStatus'
+    'Test-ConsoleReconnect'
     'Test-ReadOnly'
     'Test-LocalEcho'
     'Test-Timestamps'
@@ -1040,6 +1193,8 @@ $tests = @(
 )
 
 Write-Host "Testing $Convey"
+$tests = @($tests -like $Filter)
+if (!$tests.Count) { throw "No integration tests matched '$Filter'." }
 foreach ($t in $tests) { & $t }
 
 if ($script:failures -gt 0) {

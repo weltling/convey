@@ -171,6 +171,8 @@ Only the host to endpoint direction is affected. Received bytes and the log file
 
 With `--reconnect` convey reestablishes the connection after it drops and resumes the session. Retries use an exponential backoff that starts at 300 ms and doubles up to 5 s between attempts, and convey prints `reconnecting...` and `reconnected` on stderr so the status stays visible without disturbing the data on stdout. By default it retries indefinitely. `--max-retries N` gives up after N attempts.
 
+The interactive console keeps its keyboard mode, command prefix and UTF-8 output while reconnecting.
+
 The related `--poll` option keeps retrying the initial connection for the given number of seconds before the session begins.
 
 Pass `--wait` to wait for the endpoint to appear at startup, retrying forever instead of for a fixed number of seconds. Convey prints `waiting for '<endpoint>'` and then `connected` once it is reachable. This is handy for a serial device that is not plugged in yet, or a listener that starts later.

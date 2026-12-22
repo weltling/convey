@@ -996,6 +996,9 @@ static bool convey_wsa_init(void)
 
 static void convey_final_cleanup(void)
 {/*{{{*/
+	if (is_console) {
+		restore_console();
+	}
 	if (INVALID_HANDLE_VALUE != log_handle) {
 		CloseHandle(log_handle);
 		log_handle = INVALID_HANDLE_VALUE;
@@ -1635,10 +1638,6 @@ static convey_setup_status convey_connect(int argc, char **argv)
 static void convey_close_connection(void)
 {/*{{{*/
 	shutting_down = true;
-
-	if (is_console) {
-		restore_console();
-	}
 
 	if (convey_transport_is_socket()) {
 		if (INVALID_HANDLE_VALUE != pipe) {
