@@ -43,6 +43,8 @@
 #include <iostream>
 #include <thread>
 #include <atomic>
+#include <memory>
+#include <mutex>
 #include <regex>
 #include <vector>
 
@@ -91,6 +93,20 @@ static HANDLE stdin_thread{INVALID_HANDLE_VALUE};
 static HANDLE log_handle{INVALID_HANDLE_VALUE};
 static HANDLE log_recv_handle{INVALID_HANDLE_VALUE};
 static HANDLE log_send_handle{INVALID_HANDLE_VALUE};
+
+struct convey_file_target {
+	HANDLE handle = INVALID_HANDLE_VALUE;
+	HANDLE canceled = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+	std::mutex write_lock;
+
+	~convey_file_target()
+	{
+		if (canceled) {
+			CloseHandle(canceled);
+		}
+	}
+};
+static std::shared_ptr<convey_file_target> file_target;
 
 #define BUF_SIZE 4096
 
@@ -962,9 +978,26 @@ static void convey_bridge_fail(void)
 	}
 }/*}}}*/
 
+static void convey_cancel_file_target(const std::shared_ptr<convey_file_target>& target)
+{/*{{{*/
+	if (target && !SetEvent(target->canceled)) {
+		convey_error();
+	}
+}/*}}}*/
+
+static bool convey_wait_file_cancel(HANDLE canceled, DWORD ms = 0)
+{/*{{{*/
+	DWORD rc = WaitForSingleObject(canceled, ms);
+	if (WAIT_FAILED == rc) {
+		convey_error();
+	}
+	return WAIT_TIMEOUT != rc;
+}/*}}}*/
+
 static void convey_console_fail(void)
 {/*{{{*/
 	is_error = true;
+	convey_cancel_file_target(std::atomic_load(&file_target));
 	/* Unblock the stdin reader so the join and any reconnect proceed at once. */
 	if (INVALID_HANDLE_VALUE != stdin_thread) {
 		CancelSynchronousIo(stdin_thread);
@@ -1416,6 +1449,24 @@ static void convey_apply_line(HANDLE h, bool dtr, convey_line action)
 	}
 }/*}}}*/
 
+static bool convey_prepare_file_target(void)
+{/*{{{*/
+	auto target = std::make_shared<convey_file_target>();
+	if (!target->canceled) {
+		convey_error();
+		return false;
+	}
+
+	AcquireSRWLockShared(&shutdown_lock);
+	bool ready = !shutting_down;
+	if (ready) {
+		target->handle = pipe;
+		std::atomic_store(&file_target, target);
+	}
+	ReleaseSRWLockShared(&shutdown_lock);
+	return ready;
+}/*}}}*/
+
 static convey_setup_status convey_connect(int argc, char **argv)
 {/*{{{*/
 	DWORD rc;
@@ -1616,6 +1667,11 @@ static convey_setup_status convey_connect(int argc, char **argv)
 		return convey_setup_exit_err;
 	}
 
+	if (!conf.bridge && !conf.read_only && !convey_prepare_file_target()) {
+		convey_shutdown();
+		return convey_setup_exit_err;
+	}
+
 	return convey_setup_ok;
 }/*}}}*/
 
@@ -1630,6 +1686,13 @@ static void convey_close_connection(void)
 {/*{{{*/
 	shutting_down = true;
 
+	// Wake file sends and let any pending write finish before releasing the handle.
+	auto file = std::atomic_exchange(&file_target, std::shared_ptr<convey_file_target>{});
+	std::unique_lock<std::mutex> lock;
+	if (file) {
+		convey_cancel_file_target(file);
+		lock = std::unique_lock<std::mutex>(file->write_lock);
+	}
 	if (convey_transport_is_socket()) {
 		if (INVALID_HANDLE_VALUE != pipe) {
 			closesocket(reinterpret_cast<SOCKET>(pipe));
@@ -1673,34 +1736,57 @@ static bool convey_read_pipe(HANDLE h, char (& buf)[BUF_SIZE], DWORD* bytes, HAN
 	return rc;
 }
 
-static bool convey_write_pipe(HANDLE h, const char* buf, DWORD* bytes, HANDLE e, DWORD& er)
+static bool convey_write_pipe(HANDLE h, const char* buf, DWORD* bytes, HANDLE e, DWORD& er, HANDLE canceled = nullptr)
 {
 	DWORD total = *bytes, off = 0;
+	bool ok = true;
 
 	while (off < total) {
+		if (canceled && convey_wait_file_cancel(canceled)) {
+			er = ERROR_OPERATION_ABORTED;
+			ok = false;
+			break;
+		}
 		OVERLAPPED ov = OV_E(e);
 		DWORD written = 0;
 		bool rc = WriteFile(h, buf + off, total - off, &written, &ov);
 		er = GetLastError();
-		rc = convey_get_ov_result(h, &ov, &written, rc, er);
-		if (!rc) {
-			*bytes = off;
-			if (h == pipe && off) {
-				bytes_tx += off;
+		DWORD wait_error = ERROR_SUCCESS;
+		if (canceled && !rc && ERROR_IO_PENDING == er) {
+			HANDLE events[] = {e, canceled};
+			DWORD wait = WaitForMultipleObjects(2, events, FALSE, INFINITE);
+			if (WAIT_FAILED == wait) {
+				wait_error = GetLastError();
 			}
-			return false;
+			if (WAIT_OBJECT_0 != wait && !CancelIoEx(h, &ov)) {
+				DWORD cancel_error = GetLastError();
+				if (ERROR_NOT_FOUND != cancel_error) {
+					convey_error(cancel_error);
+				}
+			}
+		}
+		rc = convey_get_ov_result(h, &ov, &written, rc, er);
+		if (rc) {
+			off += written;
+		}
+		if (ERROR_SUCCESS != wait_error) {
+			er = wait_error;
+			rc = false;
+		}
+		if (!rc) {
+			ok = false;
+			break;
 		}
 		if (0 == written) {
 			break;
 		}
-		off += written;
 	}
 
 	*bytes = off;
 	if (h == pipe && off) {
 		bytes_tx += off;
 	}
-	return true;
+	return ok;
 }
 
 static bool convey_console_can_send(const char* action)
@@ -1714,13 +1800,18 @@ static bool convey_console_can_send(const char* action)
 	return false;
 }/*}}}*/
 
-static bool convey_send_console(const char* buf, DWORD bytes, HANDLE e = nullptr, const char* action = nullptr)
+static bool convey_send_console(const char* buf, DWORD bytes, HANDLE e = nullptr, const char* action = nullptr,
+		convey_file_target* file = nullptr)
 {/*{{{*/
 	if (!convey_console_can_send(action)) {
 		return false;
 	}
-	HANDLE target = pipe;
-	if (shutting_down || INVALID_HANDLE_VALUE == target) {
+	std::unique_lock<std::mutex> lock;
+	if (file) {
+		lock = std::unique_lock<std::mutex>(file->write_lock);
+	}
+	HANDLE target = file ? file->handle : pipe;
+	if (shutting_down || INVALID_HANDLE_VALUE == target || (file && convey_wait_file_cancel(file->canceled))) {
 		if (action) {
 			std::cerr << "\r\nconvey: cannot " << action << ": not connected\r\n";
 		}
@@ -1736,7 +1827,7 @@ static bool convey_send_console(const char* buf, DWORD bytes, HANDLE e = nullptr
 		}
 	}
 	DWORD sent = bytes, er = 0;
-	bool ok = convey_write_pipe(target, buf, &sent, e, er);
+	bool ok = convey_write_pipe(target, buf, &sent, e, er, file ? file->canceled : nullptr);
 	if (own_event) {
 		CloseHandle(e);
 	}
@@ -1852,12 +1943,12 @@ static bool convey_read_console(HANDLE h, char* buf, DWORD cap, DWORD* bytes)
 }/*}}}*/
 
 // Stream a file to the target, optionally pacing per line, console side only.
-static bool convey_send_file(const std::string& path)
+static bool convey_send_file(const std::string& path, const std::shared_ptr<convey_file_target>& target)
 {/*{{{*/
 	if (!convey_console_can_send("send a file")) {
 		return false;
 	}
-	if (INVALID_HANDLE_VALUE == pipe) {
+	if (!target || convey_wait_file_cancel(target->canceled)) {
 		std::cerr << "\r\nconvey: not connected\r\n";
 		return false;
 	}
@@ -1882,8 +1973,7 @@ static bool convey_send_file(const std::string& path)
 		return false;
 	}
 	size_t off = 0, total = enc.size();
-	bool ok = true;
-	while (off < total) {
+	while (off < total && !convey_wait_file_cancel(target->canceled)) {
 		size_t count = (total - off < BUF_SIZE) ? total - off : BUF_SIZE;
 		if (conf.send_delay > 0) {
 			const char* start = enc.data() + off;
@@ -1892,19 +1982,22 @@ static bool convey_send_file(const std::string& path)
 				count = nl - start + 1;
 			}
 		}
-		if (!convey_send_console(enc.data() + off, static_cast<DWORD>(count), ev)) {
-			ok = false;
+		if (!convey_send_console(enc.data() + off, static_cast<DWORD>(count), ev, nullptr, target.get())) {
 			break;
 		}
 		off += count;
-		if (conf.send_delay > 0 && ('\n' == enc[off - 1] || off == total)) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(conf.send_delay));
+		if (conf.send_delay > 0 && off < total && '\n' == enc[off - 1]
+				&& convey_wait_file_cancel(target->canceled, conf.send_delay == INFINITE ? INFINITE - 1 : conf.send_delay)) {
+			break;
 		}
 	}
 	CloseHandle(ev);
 
+	bool ok = off == total;
 	if (ok) {
 		std::cerr << "\r\nconvey: sent '" << path << "' (" << off << " bytes)\r\n";
+	} else if (convey_wait_file_cancel(target->canceled)) {
+		std::cerr << "\r\nconvey: send canceled for '" << path << "': connection closed\r\n";
 	} else {
 		std::cerr << "\r\nconvey: send failed for '" << path << "'\r\n";
 	}
@@ -2122,21 +2215,23 @@ static void convey_do_command(char cmd)
 			std::cout << "\x1b[2J\x1b[3J\x1b[H" << std::flush;
 		}
 		break;
-	case 'x':
+	case 'x': {
 		if (!convey_console_can_send("send a file")) {
 			break;
 		}
+		auto target = std::atomic_load(&file_target);
 		if (is_console) {
 			std::string path;
 			if (convey_prompt_line("send file: ", path)) {
-				convey_send_file(path);
+				convey_send_file(path, target);
 			}
 		} else if (!conf.send_file.empty()) {
-			convey_send_file(conf.send_file);
+			convey_send_file(conf.send_file, target);
 		} else {
 			std::cerr << "\r\nconvey: no file to send\r\n";
 		}
 		break;
+	}
 	case '.': {
 		const char* tp = "pipe";
 		if (convey_transport_is_tcp()) {
@@ -2374,7 +2469,8 @@ restart:
 	if (!conf.bridge && !conf.send_file.empty() && !file_sent) {
 		file_sent = true;
 		std::string path = conf.send_file;
-		std::thread([path]() { convey_send_file(path); }).detach();
+		auto target = std::atomic_load(&file_target);
+		std::thread([path, target]() { convey_send_file(path, target); }).detach();
 	}
 
 	if (!conf.bridge && !conf.send_init.empty()) {

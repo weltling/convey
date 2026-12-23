@@ -261,6 +261,50 @@ function Test-SendFile {
     Remove-Item $sf, $inFile, $outFile, $sendLog -ErrorAction SilentlyContinue
 }
 
+function Test-SendFileReconnect {
+    $file = [System.IO.Path]::GetTempFileName()
+    [System.IO.File]::WriteAllText($file, "first`nsecond`n")
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $proc = $null
+    try {
+        $listener.Start()
+        $port = $listener.Server.LocalEndPoint.Port
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $Convey
+        $psi.Arguments = "tcp:127.0.0.1:$port --no-xterm --reconnect --send-file `"$file`" --send-delay 2000"
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+
+        $first = $listener.AcceptTcpClientAsync()
+        if (-not $first.Wait(5000)) { Assert-Equal 'accepted' 'timeout' 'file reconnect: first connection'; return }
+        try {
+            Assert-Equal "first`n" (Read-Text $first.Result.GetStream() 32 3000) 'file reconnect: transfer starts on the first connection'
+        } finally {
+            $first.Result.Dispose()
+        }
+
+        $second = $listener.AcceptTcpClientAsync()
+        if (-not $second.Wait(5000)) { Assert-Equal 'accepted' 'timeout' 'file reconnect: replacement connection'; return }
+        try {
+            Assert-Equal '' ([string](Read-Text $second.Result.GetStream() 32 3000)) 'file reconnect: replacement connection gets no file bytes'
+            Assert-Equal $false $proc.HasExited 'file reconnect: replacement session stays open'
+        } finally {
+            $second.Result.Dispose()
+        }
+    } finally {
+        Stop-Proc $proc
+        if ($proc) { $null = $proc.WaitForExit(3000) }
+        Remove-Item -LiteralPath $file
+        $listener.Stop()
+    }
+
+    $err = $proc.StandardError.ReadToEnd()
+    Assert-Equal $true $err.Contains('send canceled for') 'file reconnect: transfer cancellation is reported'
+}
+
 function Test-SendInit {
     # --send-init sends a decoded string to the target on connect
     $port = Get-FreePort
@@ -1192,6 +1236,7 @@ $tests = @(
     'Test-HelpCommands'
     'Test-ListPorts'
     'Test-SendFile'
+    'Test-SendFileReconnect'
     'Test-SendInit'
     'Test-Expect'
     'Test-ExpectTimeout'

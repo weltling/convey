@@ -214,6 +214,7 @@ Convey can stream a local file to the target as raw bytes, which is handy for pu
 - `--send-delay <ms>` waits between sent lines, so a line buffered shell or bootloader does not drop input. Hardware flow control with `--flow-control rts/cts` achieves the same without a fixed delay.
 
 The sent bytes follow the `--raw`/`--lf`/`--crlf` line ending choice.
+A disconnect cancels an active file send. Reconnecting does not resume or restart the transfer.
 
 `--send-init <string>` sends a fixed string to the target after every connect, including reconnects, which is handy for a login or unlock sequence. It accepts `\r`, `\n`, `\t`, `\0`, `\\` and `\xHH` escapes, for example `--send-init "root\r"`.
 
