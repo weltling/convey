@@ -3,6 +3,7 @@
 // and exercises its static functions directly.
 #define CONVEY_UNIT_TEST
 #include "../main.cxx"
+#include <sstream>
 
 static int g_fail = 0;
 #define EXPECT(c) do { \
@@ -445,6 +446,19 @@ int main()
 		EXPECT(conf.dtr == convey_line_keep);
 		EXPECT(conf.rts == convey_line_keep);
 		EXPECT(run_setup({"convey", "--dtr", "bogus", "COM1"}) == convey_setup_exit_err);
+	}
+	{
+		std::ostringstream err;
+		auto* saved = std::cerr.rdbuf(err.rdbuf());
+		bool dtr = convey_apply_line(INVALID_HANDLE_VALUE, true, convey_line_pulse);
+		bool rts = convey_apply_line(INVALID_HANDLE_VALUE, false, convey_line_on);
+		std::cerr.rdbuf(saved);
+
+		EXPECT(!dtr);
+		EXPECT(!rts);
+		EXPECT(err.str().find("could not deassert DTR") != std::string::npos);
+		EXPECT(err.str().find("could not assert DTR") == std::string::npos);
+		EXPECT(err.str().find("could not assert RTS") != std::string::npos);
 	}
 	{
 		// convey_unescape decodes backslash escapes, rejecting a bad \x.

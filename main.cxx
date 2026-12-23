@@ -1424,28 +1424,36 @@ static size_t convey_backoff_next(size_t step, size_t cap)
 	return n > cap ? cap : n;
 }/*}}}*/
 
-static void convey_set_line(HANDLE h, bool dtr, bool on)
+static bool convey_set_line(HANDLE h, bool dtr, bool on)
 {/*{{{*/
-	EscapeCommFunction(h, dtr ? (on ? SETDTR : CLRDTR) : (on ? SETRTS : CLRRTS));
+	if (EscapeCommFunction(h, dtr ? (on ? SETDTR : CLRDTR) : (on ? SETRTS : CLRRTS))) {
+		return true;
+	}
+	DWORD er = GetLastError();
+	std::cerr << "\r\nconvey: could not " << (on ? "assert " : "deassert ") << (dtr ? "DTR" : "RTS") << "\r\n";
+	convey_error(er);
+	return false;
 }/*}}}*/
 
 // Apply a DTR/RTS action, a pulse briefly deasserts the line then reasserts it.
-static void convey_apply_line(HANDLE h, bool dtr, convey_line action)
+static bool convey_apply_line(HANDLE h, bool dtr, convey_line action)
 {/*{{{*/
 	switch (action) {
+	case convey_line_keep:
+		return true;
 	case convey_line_on:
-		convey_set_line(h, dtr, true);
-		break;
+		return convey_set_line(h, dtr, true);
 	case convey_line_off:
-		convey_set_line(h, dtr, false);
-		break;
+		return convey_set_line(h, dtr, false);
 	case convey_line_pulse:
-		convey_set_line(h, dtr, false);
+		if (!convey_set_line(h, dtr, false)) {
+			return false;
+		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(conf.reset_ms));
-		convey_set_line(h, dtr, true);
-		break;
+		return convey_set_line(h, dtr, true);
 	default:
-		break;
+		std::cerr << "\r\nconvey: invalid serial line action\r\n";
+		return false;
 	}
 }/*}}}*/
 
@@ -1609,11 +1617,9 @@ static convey_setup_status convey_connect(int argc, char **argv)
 			return convey_setup_exit_err;
 		}
 
-		if (convey_line_keep != conf.dtr) {
-			convey_apply_line(pipe, true, conf.dtr);
-		}
-		if (convey_line_keep != conf.rts) {
-			convey_apply_line(pipe, false, conf.rts);
+		if (!convey_apply_line(pipe, true, conf.dtr) || !convey_apply_line(pipe, false, conf.rts)) {
+			convey_shutdown();
+			return convey_setup_exit_err;
 		}
 	}
 
@@ -2155,8 +2161,7 @@ static void convey_do_command(char cmd)
 		break;
 	case 'r':
 		if (INVALID_HANDLE_VALUE != pipe && FILE_TYPE_CHAR == GetFileType(pipe)) {
-			convey_apply_line(pipe, true, convey_line_pulse);
-			if (conf.verbose) {
+			if (convey_apply_line(pipe, true, convey_line_pulse) && conf.verbose) {
 				std::cout << "\r\nconvey: dtr reset pulse\r\n" << std::flush;
 			}
 		} else {

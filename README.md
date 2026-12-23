@@ -199,6 +199,7 @@ The same list is available without starting a session by running `convey --help-
 A BREAK on the serial console is how a Linux guest receives `Alt+SysRq`, see the Sysrq section below.
 
 The `--dtr` and `--rts` options set those serial control lines when the port is opened, each taking `on`, `off` or `pulse`. A `pulse` deasserts the line for the `--reset-ms` time, 120 ms by default, and then reasserts it, the same reset pulse `Ctrl+A r` sends for DTR.
+If Windows rejects a line change at startup, Convey reports the error and exits. A failed reset from the command menu is reported without ending the session.
 
 The command prefix defaults to `Ctrl+A` and can be changed with `--escape`, which accepts a control key spec such as `^]`, `ctrl-]`, `ctrl+x` or `C-x`. This helps when `Ctrl+A` collides with a shell or readline binding.
 
