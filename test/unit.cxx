@@ -169,7 +169,7 @@ int main()
 		// timestamps prefix each line and preserve the payload
 		bool ls = true;
 		std::string out;
-		convey_stamp_lines("ab\ncd", 5, ls, out, convey_timestamp_local, 0);
+		convey_stamp_lines("ab\ncd", 5, ls, out, convey_timestamp_local, 0, false, "");
 		size_t brackets = 0;
 		for (size_t i = 0; i < out.size(); ++i) { if (out[i] == '[') ++brackets; }
 		EXPECT(brackets == 2);
@@ -181,7 +181,7 @@ int main()
 		// a trailing newline leaves the next write at a line start
 		bool ls = true;
 		std::string out;
-		convey_stamp_lines("x\n", 2, ls, out, convey_timestamp_local, 0);
+		convey_stamp_lines("x\n", 2, ls, out, convey_timestamp_local, 0, false, "");
 		EXPECT(ls);
 	}
 	{
@@ -191,6 +191,24 @@ int main()
 		EXPECT(run_setup({"convey", "--timestamp-mode", "unknown", "COM1"}) == convey_setup_exit_err);
 		EXPECT(run_setup({"convey", "--timestamps", "--timestamp-mode", "off", "COM1"}) == convey_setup_ok);
 		EXPECT(conf.timestamp == convey_timestamp_off);
+		EXPECT(run_setup({"convey", "--timestamps=false", "COM1"}) == convey_setup_ok);
+		EXPECT(conf.timestamp == convey_timestamp_off);
+	}
+	{
+		SYSTEMTIME utc{2026, 12, 0, 31, 20, 45, 37, 0};
+		SYSTEMTIME local{2027, 1, 0, 1, 2, 15, 37, 0};
+		std::string out;
+		EXPECT(convey_iso8601_stamp(utc, local, out));
+		EXPECT(out == "[2027-01-01T02:15:37+05:30] ");
+		out.clear();
+		EXPECT(convey_iso8601_stamp(local, utc, out));
+		EXPECT(out == "[2026-12-31T20:45:37-05:30] ");
+		out.clear();
+		EXPECT(convey_iso8601_stamp(utc, utc, out));
+		EXPECT(out == "[2026-12-31T20:45:37+00:00] ");
+		EXPECT(run_setup({"convey", "--timestamps=%Q", "COM1"}) == convey_setup_exit_err);
+		EXPECT(run_setup({"convey", "--timestamps=%", "COM1"}) == convey_setup_exit_err);
+		EXPECT(run_setup({"convey", "--timestamps=%n", "COM1"}) == convey_setup_exit_err);
 	}
 	{
 		// hex dump shows the offset, the bytes and an ascii gutter

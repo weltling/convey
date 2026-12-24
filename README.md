@@ -148,6 +148,8 @@ Pass `--timestamps` or `--timestamp-mode local` to prefix each received line wit
 
 Timestamps are off by default. An explicit `--timestamp-mode` takes precedence over `--timestamps`.
 
+Use `--timestamps=iso8601` for local timestamps with the date and UTC offset, for example `[2026-12-24T17:30:08+01:00]`. For a custom local format, pass a Windows `strftime` pattern after `=`, for example `--timestamps="%Y-%m-%d %H:%M"` for `[2026-12-24 17:30]`. Patterns must stay on one line, so `%n` is not supported. The format does not affect `--timestamp-mode elapsed` or `--timestamp-mode off`.
+
 For example, `convey.exe --timestamp-mode elapsed tcp:10.0.0.5:4445`.
 
 

@@ -212,6 +212,15 @@ function Test-HelpCommands {
     $out = [System.IO.File]::ReadAllText($outFile)
     Assert-Equal $true ($out -match '--help-keys') '--help points at --help-keys'
     Assert-Equal $true ($out -cmatch '--timestamp-mode MODE \[off\][ \t]+Timestamp mode: off, local, elapsed\.') '--help lists timestamp modes and the default'
+    $helpLines = $out -split '\r?\n'
+    $flowLine = $helpLines -cmatch '^ +--flow-control MODE \[none\][ \t]+Flow control:'
+    $formatLine = $helpLines -cmatch '^ +--timestamps \[=FORMAT\][ \t]+Show local timestamps\. Use iso8601 or a strftime pattern\.$'
+    Assert-Equal 1 $flowLine.Count '--help lists flow control on one line'
+    Assert-Equal 1 $formatLine.Count '--help lists local timestamp formats on one line'
+    if ($formatLine.Count -eq 1 -and $flowLine.Count -eq 1) {
+        Assert-Equal ($flowLine[0].IndexOf('Flow control:')) ($formatLine[0].IndexOf('Show local timestamps.')) '--help aligns the timestamp description with flow control'
+    }
+    Assert-Equal $false ($out -match '--timestamp-format') '--help does not list a separate timestamp format switch'
     Remove-Item $outFile -ErrorAction SilentlyContinue
 
     $keysFile = [System.IO.Path]::GetTempFileName()
@@ -819,14 +828,22 @@ function Test-LocalEcho {
 }
 
 function Test-Timestamps {
-    # timestamps prefix received lines with a local time stamp
+    param([string]$Format)
+
     $port = Get-FreePort
     $inFile = [System.IO.Path]::GetTempFileName()
     $outFile = [System.IO.Path]::GetTempFileName()
 
-    $p = Start-Process -FilePath $Convey `
-        -ArgumentList "tcp-listen:$port", "--no-xterm", "--timestamps" `
+    $options = @('--no-xterm')
+    if ($Format) {
+        $options += "--timestamps=`"$Format`""
+    } else {
+        $options += '--timestamps'
+    }
+    $options += "tcp-listen:$port"
+    $p = Start-Process -FilePath $Convey -ArgumentList $options `
         -RedirectStandardInput $inFile -RedirectStandardOutput $outFile -PassThru -NoNewWindow
+    $before = [DateTimeOffset]::UtcNow
     try {
         Start-Sleep -Milliseconds 600
         $client = [System.Net.Sockets.TcpClient]::new()
@@ -841,8 +858,28 @@ function Test-Timestamps {
     }
     Start-Sleep -Milliseconds 200
     $out = [System.IO.File]::ReadAllText($outFile)
-    Assert-Equal $true ($out -match '\[\d\d:\d\d:\d\d\] hello') 'timestamps prefix the received line'
+    if ($Format -eq 'iso8601') {
+        $valid = $out -cmatch '^\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d)\] hello\n$'
+        Assert-Equal $true $valid 'ISO 8601 timestamp includes date, time, and UTC offset'
+        if ($valid) {
+            $stamp = [DateTimeOffset]::ParseExact($Matches[1], "yyyy-MM-dd'T'HH:mm:sszzz", [Globalization.CultureInfo]::InvariantCulture)
+            Assert-Equal $true ($stamp -ge $before.AddSeconds(-1) -and $stamp -le [DateTimeOffset]::UtcNow) 'ISO 8601 timestamp represents the receipt time'
+            Assert-Equal ([TimeZoneInfo]::Local.GetUtcOffset($stamp)) $stamp.Offset 'ISO 8601 timestamp uses the local UTC offset'
+        }
+    } elseif ($Format) {
+        Assert-Equal $true ($out -cmatch '^\[date=\d{4}-\d\d-\d\d \d\d:\d\d %\] hello\n$') 'custom timestamps preserve spaces and expand strftime conversions'
+    } else {
+        Assert-Equal $true ($out -match '\[\d\d:\d\d:\d\d\] hello') 'timestamps prefix the received line'
+    }
     Remove-Item $inFile, $outFile -ErrorAction SilentlyContinue
+}
+
+function Test-TimestampsIso8601 {
+    Test-Timestamps -Format iso8601
+}
+
+function Test-TimestampsCustom {
+    Test-Timestamps -Format 'date=%Y-%m-%d %H:%M %%'
 }
 
 function Test-TimestampsElapsed {
@@ -854,7 +891,7 @@ function Test-TimestampsElapsed {
         $port = $listener.Server.LocalEndPoint.Port
         $psi = [System.Diagnostics.ProcessStartInfo]::new()
         $psi.FileName = $Convey
-        $psi.Arguments = "tcp:127.0.0.1:$port --reconnect --no-xterm --timestamp-mode elapsed --log-recv `"$log`""
+        $psi.Arguments = "tcp:127.0.0.1:$port --reconnect --no-xterm --timestamp-mode elapsed --timestamps=iso8601 --log-recv `"$log`""
         $psi.UseShellExecute = $false
         $psi.RedirectStandardInput = $true
         $psi.RedirectStandardOutput = $true
@@ -1312,6 +1349,8 @@ $tests = @(
     'Test-ReadOnly'
     'Test-LocalEcho'
     'Test-Timestamps'
+    'Test-TimestampsIso8601'
+    'Test-TimestampsCustom'
     'Test-TimestampsElapsed'
     'Test-Hex'
     'Test-CtrlAQuit'

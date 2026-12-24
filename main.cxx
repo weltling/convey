@@ -41,6 +41,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <iostream>
 #include <thread>
 #include <atomic>
@@ -241,6 +242,8 @@ struct convey_conf {
 	bool no_xterm;
 	bool read_only;
 	convey_timestamp timestamp;
+	bool timestamp_iso8601;
+	std::string timestamp_pattern;
 	bool hex;
 	convey_eol eol;
 	bool reconnect;
@@ -549,6 +552,27 @@ static void convey_key_help(std::ostream &out, const char *nl)
 		<< "  ?   show this list" << nl;
 }
 
+static bool convey_valid_timestamp_pattern(const std::string& pattern)
+{/*{{{*/
+	if (pattern.find_first_of("\r\n") != std::string::npos) {
+		return false;
+	}
+	// UCRT calls the invalid parameter handler for unsupported conversions.
+	for (size_t i = 0; i < pattern.size(); ++i) {
+		if ('%' != pattern[i]) {
+			continue;
+		}
+		++i;
+		if (i < pattern.size() && '#' == pattern[i]) {
+			++i;
+		}
+		if (i == pattern.size() || !std::strchr("aAbBcCdDeFgGhHIjmMprRStTuUVwWxyYzZ%X", pattern[i])) {
+			return false;
+		}
+	}
+	return true;
+}/*}}}*/
+
 static convey_setup_status convey_conf_setup(int argc, char **argv)
 {/*{{{*/
 	CLI::App app{"IPC through a named pipe, a serial port or a TCP endpoint.", "convey"};
@@ -574,7 +598,8 @@ static convey_setup_status convey_conf_setup(int argc, char **argv)
 	uint32_t break_ms = 300;
 	uint32_t reset_ms = 120;
 	double poll = 0.0;
-	bool bridge = false, reconnect = false, no_xterm = false, read_only = false, timestamps = false, hex = false, log_append = false, verbose = false;
+	bool bridge = false, reconnect = false, no_xterm = false, read_only = false, hex = false, log_append = false, verbose = false;
+	std::string timestamps;
 	std::string timestamp_mode = "off";
 	bool wait = false;
 	bool eol_raw = false, eol_lf = false, eol_crlf = false;
@@ -630,7 +655,8 @@ static convey_setup_status convey_conf_setup(int argc, char **argv)
 
 	app.add_flag("--no-xterm", no_xterm, "Disable xterm support.")->group("General");
 	app.add_flag("--read-only", read_only, "Monitor only and do not send anything to the endpoint.")->group("General");
-	app.add_flag("--timestamps", timestamps, "Prefix each received line with a local time stamp.")->group("General");
+	app.add_flag("--timestamps", timestamps, "Show local timestamps. Use iso8601 or a strftime pattern.")
+		->group("General")->option_text("[=FORMAT]");
 	auto* timestamp_mode_option = app.add_option("--timestamp-mode", timestamp_mode, "Timestamp mode: off, local, elapsed.")
 		->group("General")->option_text("MODE [" + timestamp_mode + "]")
 		->check(CLI::IsMember({"off", "local", "elapsed"}));
@@ -723,7 +749,21 @@ static convey_setup_status convey_conf_setup(int argc, char **argv)
 	conf.pipe_poll = poll;
 	conf.no_xterm = no_xterm;
 	conf.read_only = read_only;
-	if (timestamps && !timestamp_mode_option->count()) {
+	bool show_timestamps = !timestamps.empty();
+	conf.timestamp_iso8601 = "iso8601" == timestamps;
+	conf.timestamp_pattern.clear();
+	if (show_timestamps && !conf.timestamp_iso8601 && "time" != timestamps) {
+		// Preserve the boolean values accepted by the old flag.
+		if (!CLI::detail::lexical_cast(timestamps, show_timestamps)) {
+			show_timestamps = true;
+			if (!convey_valid_timestamp_pattern(timestamps)) {
+				std::cerr << "convey: invalid --timestamps format. Use iso8601 or a single line strftime pattern." << std::endl;
+				return convey_setup_exit_err;
+			}
+			conf.timestamp_pattern = "[" + timestamps + "] ";
+		}
+	}
+	if (show_timestamps && !timestamp_mode_option->count()) {
 		timestamp_mode = "local";
 	}
 	conf.timestamp = "elapsed" == timestamp_mode ? convey_timestamp_elapsed
@@ -1876,13 +1916,55 @@ static std::string convey_elapsed_stamp(uint64_t ms)
 	return stamp;
 }/*}}}*/
 
+static bool convey_iso8601_stamp(const SYSTEMTIME& utc, const SYSTEMTIME& local, std::string& out)
+{/*{{{*/
+	FILETIME utc_file, local_file;
+	if (!SystemTimeToFileTime(&utc, &utc_file) || !SystemTimeToFileTime(&local, &local_file)) {
+		return false;
+	}
+	// Treat both readings as UTC to calculate the signed offset across date boundaries.
+	uint64_t utc_ticks = (static_cast<uint64_t>(utc_file.dwHighDateTime) << 32) | utc_file.dwLowDateTime;
+	uint64_t local_ticks = (static_cast<uint64_t>(local_file.dwHighDateTime) << 32) | local_file.dwLowDateTime;
+	int offset = static_cast<int>((static_cast<int64_t>(local_ticks) - static_cast<int64_t>(utc_ticks)) / 600000000);
+	unsigned minutes = static_cast<unsigned>(std::abs(offset));
+	char stamp[32];
+	int n = wsprintfA(stamp, "[%04u-%02u-%02uT%02u:%02u:%02u%c%02u:%02u] ",
+		local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond,
+		offset < 0 ? '-' : '+', minutes / 60, minutes % 60);
+	out.append(stamp, n);
+	return true;
+}/*}}}*/
+
 static void convey_stamp_lines(const char* buf, DWORD bytes, bool& at_line_start, std::string& out,
-		convey_timestamp mode, uint64_t session_start)
+		convey_timestamp mode, uint64_t session_start, bool iso8601, const std::string& pattern)
 {/*{{{*/
 	for (DWORD i = 0; i < bytes; ++i) {
 		if (at_line_start) {
 			if (convey_timestamp_elapsed == mode) {
 				out += convey_elapsed_stamp(GetTickCount64() - session_start);
+			} else if (iso8601) {
+				SYSTEMTIME utc, local;
+				GetSystemTime(&utc);
+				if (!SystemTimeToTzSpecificLocalTimeEx(nullptr, &utc, &local) || !convey_iso8601_stamp(utc, local, out)) {
+					DWORD er = GetLastError();
+					std::cerr << "convey: could not format ISO 8601 timestamp\r\n";
+					convey_error(er);
+					out += "[timestamp unavailable] ";
+				}
+			} else if (!pattern.empty()) {
+				std::time_t now = std::time(nullptr);
+				std::tm local;
+				char stamp[BUF_SIZE];
+				size_t n = 0;
+				if (0 == localtime_s(&local, &now)) {
+					n = std::strftime(stamp, sizeof stamp, pattern.c_str(), &local);
+				}
+				if (n) {
+					out.append(stamp, n);
+				} else {
+					std::cerr << "convey: could not format custom timestamp\r\n";
+					out += "[timestamp unavailable] ";
+				}
 			} else {
 				SYSTEMTIME st;
 				GetLocalTime(&st);
@@ -2634,7 +2716,8 @@ restart:
 				}
 				if (convey_timestamp_off != conf.timestamp) {
 					static bool ts_line_start = true;
-					convey_stamp_lines(wbuf, wbytes, ts_line_start, tsbuf, conf.timestamp, session_start);
+					convey_stamp_lines(wbuf, wbytes, ts_line_start, tsbuf, conf.timestamp, session_start,
+						conf.timestamp_iso8601, conf.timestamp_pattern);
 					wbuf = tsbuf.data();
 					wbytes = (DWORD)tsbuf.size();
 				}
