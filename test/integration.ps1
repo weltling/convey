@@ -930,6 +930,71 @@ function Test-TimestampsElapsed {
     }
 }
 
+function Test-TimestampsToggle {
+    foreach ($configured in $false, $true) {
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $log = [System.IO.Path]::GetTempFileName()
+        $proc = $null
+        $client = $null
+        try {
+            $listener.Start()
+            $port = $listener.Server.LocalEndPoint.Port
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $Convey
+            $psi.Arguments = "tcp:127.0.0.1:$port --no-xterm --log-recv `"$log`""
+            if ($configured) { $psi.Arguments += ' --timestamps="year=%Y"' }
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $pending = $listener.AcceptTcpClientAsync()
+            if (-not $pending.Wait(5000)) { Assert-Equal 'accepted' 'timeout' 'timestamp toggle: connection'; return }
+            $client = $pending.Result
+            $stream = $client.GetStream()
+            $inputStream = $proc.StandardInput.BaseStream
+            $command = [byte[]](1, 0x74)
+            $enabled = $configured
+            $prefix = if ($configured) { '\[year=\d{4}\] ' } else { '\[\d\d:\d\d:\d\d\] ' }
+
+            foreach ($payload in 'first', 'second', 'third') {
+                if ($payload -ne 'first') {
+                    $inputStream.Write($command, 0, $command.Length)
+                    $inputStream.Flush()
+                    $enabled = -not $enabled
+                    $state = if ($enabled) { 'on' } else { 'off' }
+                    $blank = $proc.StandardOutput.ReadLineAsync()
+                    if (-not $blank.Wait(3000)) { Assert-Equal 'received' 'timeout' 'timestamp toggle: command output'; return }
+                    $status = $proc.StandardOutput.ReadLineAsync()
+                    if (-not $status.Wait(3000)) { Assert-Equal $state 'timeout' 'timestamp toggle: state'; return }
+                    Assert-Equal "convey: timestamps $state" $status.Result 'timestamp toggle reports its state'
+                }
+
+                $data = [System.Text.Encoding]::ASCII.GetBytes("$payload`n")
+                $stream.Write($data, 0, $data.Length)
+                $line = $proc.StandardOutput.ReadLineAsync()
+                if (-not $line.Wait(3000)) { Assert-Equal $payload 'timeout' 'timestamp toggle: received line'; return }
+                if ($enabled) {
+                    Assert-Equal $true ($line.Result -cmatch "^${prefix}${payload}$") 'timestamp toggle uses the selected format when enabled'
+                } else {
+                    Assert-Equal $payload $line.Result 'timestamp toggle leaves output raw when disabled'
+                }
+            }
+
+            $client.Dispose()
+            Assert-Equal $true $proc.WaitForExit(3000) 'timestamp toggle: session exits after disconnect'
+            if ($proc.HasExited) {
+                Assert-Equal "first`nsecond`nthird`n" ([System.IO.File]::ReadAllText($log)) 'timestamp toggle leaves receive logs raw'
+            }
+        } finally {
+            if ($client) { $client.Dispose() }
+            Stop-Proc $proc
+            if ($proc) { $null = $proc.WaitForExit(3000) }
+            $listener.Stop()
+            Remove-Item -LiteralPath $log
+        }
+    }
+}
+
 function Test-Hex {
     # hex renders the received stream as a hex dump
     $port = Get-FreePort
@@ -1101,6 +1166,7 @@ function Test-CtrlAMenu {
     Start-Sleep -Milliseconds 200
     $out = [System.IO.File]::ReadAllText($outFile)
     Assert-Equal $true ($out -match 'Session commands') 'ctrl-a ? lists the commands'
+    Assert-Equal $true ($out.Contains("  t   toggle timestamps`r`n")) 'ctrl-a ? lists the timestamp toggle'
     Assert-Equal $true ($out -match 'connected') 'ctrl-a . shows the status'
     Assert-Equal $true ($out -match 'rx \d+, tx \d+, up ') 'ctrl-a . shows byte and uptime stats'
     # The console uses DISABLE_NEWLINE_AUTO_RETURN, so convey must emit CRLF or
@@ -1352,6 +1418,7 @@ $tests = @(
     'Test-TimestampsIso8601'
     'Test-TimestampsCustom'
     'Test-TimestampsElapsed'
+    'Test-TimestampsToggle'
     'Test-Hex'
     'Test-CtrlAQuit'
     'Test-CustomEscape'

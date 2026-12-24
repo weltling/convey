@@ -148,6 +148,8 @@ Pass `--timestamps` or `--timestamp-mode local` to prefix each received line wit
 
 Timestamps are off by default. An explicit `--timestamp-mode` takes precedence over `--timestamps`.
 
+Press `Ctrl+A` then `t` to toggle timestamps during a session. Turning them back on restores the selected mode and format, or uses local time if no mode was selected. The elapsed timer keeps running while timestamps are hidden.
+
 Use `--timestamps=iso8601` for local timestamps with the date and UTC offset, for example `[2026-12-24T17:30:08+01:00]`. For a custom local format, pass a Windows `strftime` pattern after `=`, for example `--timestamps="%Y-%m-%d %H:%M"` for `[2026-12-24 17:30]`. Patterns must stay on one line, so `%n` is not supported. The format does not affect `--timestamp-mode elapsed` or `--timestamp-mode off`.
 
 For example, `convey.exe --timestamp-mode elapsed tcp:10.0.0.5:4445`.
@@ -191,6 +193,7 @@ While a session is running, press `Ctrl+A` followed by a command key:
 - `r` sends a reset pulse on the serial DTR line. It deasserts DTR for the `--reset-ms` time, 120 ms by default, then reasserts it, which resets many boards. It works only on a physical COM port.
 - `m` shows the modem line status, the CTS, DSR, DCD and RI inputs. It works only on a physical COM port.
 - `h` toggles the hex view of the received stream.
+- `t` toggles timestamps on and off.
 - `e` toggles local echo, showing typed input on targets that do not echo.
 - `l` toggles logging on and off. With no `--log` configured it starts logging to an automatically named `convey-<timestamp>.log` session file in the working directory.
 - `c` clears the screen.

@@ -74,6 +74,7 @@ static bool is_console{false},
 static std::atomic<bool> is_error{false};
 static std::atomic<bool> shutting_down{false};
 static std::atomic<bool> hex_on{false};
+static std::atomic<bool> timestamps_on{false};
 static std::atomic<bool> logging_on{true};
 static std::atomic<bool> file_sent{false};
 static std::atomic<bool> echo_on{false};
@@ -544,6 +545,7 @@ static void convey_key_help(std::ostream &out, const char *nl)
 		<< "  r   pulse the serial DTR line to reset" << nl
 		<< "  m   show the modem line status" << nl
 		<< "  h   toggle the hex view" << nl
+		<< "  t   toggle timestamps" << nl
 		<< "  e   toggle local echo" << nl
 		<< "  l   toggle logging" << nl
 		<< "  c   clear the screen" << nl
@@ -768,6 +770,7 @@ static convey_setup_status convey_conf_setup(int argc, char **argv)
 	}
 	conf.timestamp = "elapsed" == timestamp_mode ? convey_timestamp_elapsed
 		: "local" == timestamp_mode ? convey_timestamp_local : convey_timestamp_off;
+	timestamps_on = convey_timestamp_off != conf.timestamp;
 	conf.hex = hex;
 	hex_on = hex;
 	if ((eol_raw ? 1 : 0) + (eol_lf ? 1 : 0) + (eol_crlf ? 1 : 0) > 1) {
@@ -2301,6 +2304,10 @@ static void convey_do_command(char cmd)
 		hex_on = !hex_on;
 		std::cout << "\r\nconvey: hex " << (hex_on ? "on" : "off") << "\r\n" << std::flush;
 		break;
+	case 't':
+		timestamps_on = !timestamps_on;
+		std::cout << "\r\nconvey: timestamps " << (timestamps_on ? "on" : "off") << "\r\n" << std::flush;
+		break;
 	case 'e':
 		echo_on = !echo_on;
 		std::cout << "\r\nconvey: local echo " << (echo_on ? "on" : "off") << "\r\n" << std::flush;
@@ -2714,12 +2721,15 @@ restart:
 					wbuf = hexbuf.data();
 					wbytes = (DWORD)hexbuf.size();
 				}
-				if (convey_timestamp_off != conf.timestamp) {
-					static bool ts_line_start = true;
-					convey_stamp_lines(wbuf, wbytes, ts_line_start, tsbuf, conf.timestamp, session_start,
+				static bool ts_line_start = true;
+				if (timestamps_on) {
+					convey_timestamp mode = convey_timestamp_off == conf.timestamp ? convey_timestamp_local : conf.timestamp;
+					convey_stamp_lines(wbuf, wbytes, ts_line_start, tsbuf, mode, session_start,
 						conf.timestamp_iso8601, conf.timestamp_pattern);
 					wbuf = tsbuf.data();
 					wbytes = (DWORD)tsbuf.size();
+				} else {
+					ts_line_start = '\n' == wbuf[wbytes - 1];
 				}
 				DWORD wb = wbytes;
 				if (out_is_pipe) {
