@@ -969,7 +969,8 @@ function Test-TimestampsToggle {
                     Assert-Equal "convey: timestamps $state" $status.Result 'timestamp toggle reports its state'
                 }
 
-                $data = [System.Text.Encoding]::ASCII.GetBytes("$payload`n")
+                $ending = if ($enabled) { "`r" } else { "`n" }
+                $data = [System.Text.Encoding]::ASCII.GetBytes("$payload$ending")
                 $stream.Write($data, 0, $data.Length)
                 $line = $proc.StandardOutput.ReadLineAsync()
                 if (-not $line.Wait(3000)) { Assert-Equal $payload 'timeout' 'timestamp toggle: received line'; return }
@@ -983,7 +984,8 @@ function Test-TimestampsToggle {
             $client.Dispose()
             Assert-Equal $true $proc.WaitForExit(3000) 'timestamp toggle: session exits after disconnect'
             if ($proc.HasExited) {
-                Assert-Equal "first`nsecond`nthird`n" ([System.IO.File]::ReadAllText($log)) 'timestamp toggle leaves receive logs raw'
+                $raw = if ($configured) { "first`rsecond`nthird`r" } else { "first`nsecond`rthird`n" }
+                Assert-Equal $raw ([System.IO.File]::ReadAllText($log)) 'timestamp toggle leaves receive logs raw'
             }
         } finally {
             if ($client) { $client.Dispose() }

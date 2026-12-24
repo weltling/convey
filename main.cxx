@@ -1938,11 +1938,24 @@ static bool convey_iso8601_stamp(const SYSTEMTIME& utc, const SYSTEMTIME& local,
 	return true;
 }/*}}}*/
 
-static void convey_stamp_lines(const char* buf, DWORD bytes, bool& at_line_start, std::string& out,
+struct convey_stamp_state {
+	bool at_line_start = true;
+	bool after_cr = false;
+};
+
+static void convey_stamp_lines(const char* buf, DWORD bytes, convey_stamp_state& state, std::string& out,
 		convey_timestamp mode, uint64_t session_start, bool iso8601, const std::string& pattern)
 {/*{{{*/
 	for (DWORD i = 0; i < bytes; ++i) {
-		if (at_line_start) {
+		char c = buf[i];
+		// The preceding CR already ended the display line, even across reads.
+		if (state.after_cr) {
+			state.after_cr = false;
+			if ('\n' == c) {
+				continue;
+			}
+		}
+		if (state.at_line_start && convey_timestamp_off != mode) {
 			if (convey_timestamp_elapsed == mode) {
 				out += convey_elapsed_stamp(GetTickCount64() - session_start);
 			} else if (iso8601) {
@@ -1975,12 +1988,13 @@ static void convey_stamp_lines(const char* buf, DWORD bytes, bool& at_line_start
 				int n = wsprintfA(stamp, "[%02u:%02u:%02u] ", st.wHour, st.wMinute, st.wSecond);
 				out.append(stamp, n);
 			}
-			at_line_start = false;
 		}
-		out.push_back(buf[i]);
-		if ('\n' == buf[i]) {
-			at_line_start = true;
+		out.push_back(c);
+		state.after_cr = '\r' == c && convey_timestamp_off != mode;
+		if (state.after_cr) {
+			out.push_back('\n');
 		}
+		state.at_line_start = '\n' == c || state.after_cr;
 	}
 }/*}}}*/
 
@@ -2721,15 +2735,21 @@ restart:
 					wbuf = hexbuf.data();
 					wbytes = (DWORD)hexbuf.size();
 				}
-				static bool ts_line_start = true;
+				static convey_stamp_state stamp_state;
+				convey_timestamp mode = convey_timestamp_off;
 				if (timestamps_on) {
-					convey_timestamp mode = convey_timestamp_off == conf.timestamp ? convey_timestamp_local : conf.timestamp;
-					convey_stamp_lines(wbuf, wbytes, ts_line_start, tsbuf, mode, session_start,
+					mode = convey_timestamp_off == conf.timestamp ? convey_timestamp_local : conf.timestamp;
+				}
+				if (convey_timestamp_off != mode || stamp_state.after_cr) {
+					convey_stamp_lines(wbuf, wbytes, stamp_state, tsbuf, mode, session_start,
 						conf.timestamp_iso8601, conf.timestamp_pattern);
 					wbuf = tsbuf.data();
 					wbytes = (DWORD)tsbuf.size();
 				} else {
-					ts_line_start = '\n' == wbuf[wbytes - 1];
+					stamp_state.at_line_start = '\n' == wbuf[wbytes - 1];
+				}
+				if (!wbytes) {
+					continue;
 				}
 				DWORD wb = wbytes;
 				if (out_is_pipe) {

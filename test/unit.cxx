@@ -167,22 +167,29 @@ int main()
 	}
 	{
 		// timestamps prefix each line and preserve the payload
-		bool ls = true;
+		convey_stamp_state state;
 		std::string out;
-		convey_stamp_lines("ab\ncd", 5, ls, out, convey_timestamp_local, 0, false, "");
+		convey_stamp_lines("ab\ncd", 5, state, out, convey_timestamp_local, 0, false, "");
 		size_t brackets = 0;
 		for (size_t i = 0; i < out.size(); ++i) { if (out[i] == '[') ++brackets; }
 		EXPECT(brackets == 2);
-		EXPECT(!ls);
+		EXPECT(!state.at_line_start);
 		EXPECT(out.find("ab\n") != std::string::npos);
 		EXPECT(out.find("cd") != std::string::npos);
 	}
 	{
-		// a trailing newline leaves the next write at a line start
-		bool ls = true;
+		convey_stamp_state state;
 		std::string out;
-		convey_stamp_lines("x\n", 2, ls, out, convey_timestamp_local, 0, false, "");
-		EXPECT(ls);
+		convey_stamp_lines("hello\r", 6, state, out, convey_timestamp_local, 0, false, "[time] ");
+		EXPECT(out == "[time] hello\r\n");
+		convey_stamp_lines("world\r\nagain\r", 13, state, out, convey_timestamp_local, 0, false, "[time] ");
+		EXPECT(out == "[time] hello\r\n[time] world\r\n[time] again\r\n");
+		convey_stamp_lines("\nlast\n", 6, state, out, convey_timestamp_local, 0, false, "[time] ");
+		EXPECT(out == "[time] hello\r\n[time] world\r\n[time] again\r\n[time] last\n");
+		convey_stamp_lines("x\r", 2, state, out, convey_timestamp_local, 0, false, "[time] ");
+		out.clear();
+		convey_stamp_lines("\ny\r", 3, state, out, convey_timestamp_off, 0, false, "");
+		EXPECT(out == "y\r");
 	}
 	{
 		EXPECT(convey_elapsed_stamp(999) == "[+00:00:00] ");
