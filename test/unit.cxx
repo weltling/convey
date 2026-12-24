@@ -169,7 +169,7 @@ int main()
 		// timestamps prefix each line and preserve the payload
 		bool ls = true;
 		std::string out;
-		convey_stamp_lines("ab\ncd", 5, ls, out);
+		convey_stamp_lines("ab\ncd", 5, ls, out, convey_timestamp_local, 0);
 		size_t brackets = 0;
 		for (size_t i = 0; i < out.size(); ++i) { if (out[i] == '[') ++brackets; }
 		EXPECT(brackets == 2);
@@ -181,8 +181,16 @@ int main()
 		// a trailing newline leaves the next write at a line start
 		bool ls = true;
 		std::string out;
-		convey_stamp_lines("x\n", 2, ls, out);
+		convey_stamp_lines("x\n", 2, ls, out, convey_timestamp_local, 0);
 		EXPECT(ls);
+	}
+	{
+		EXPECT(convey_elapsed_stamp(999) == "[+00:00:00] ");
+		EXPECT(convey_elapsed_stamp(83000) == "[+00:01:23] ");
+		EXPECT(convey_elapsed_stamp(360000000) == "[+100:00:00] ");
+		EXPECT(run_setup({"convey", "--timestamp-mode", "unknown", "COM1"}) == convey_setup_exit_err);
+		EXPECT(run_setup({"convey", "--timestamps", "--timestamp-mode", "off", "COM1"}) == convey_setup_ok);
+		EXPECT(conf.timestamp == convey_timestamp_off);
 	}
 	{
 		// hex dump shows the offset, the bytes and an ascii gutter

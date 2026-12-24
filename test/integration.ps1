@@ -211,6 +211,7 @@ function Test-HelpCommands {
         -RedirectStandardOutput $outFile -PassThru -NoNewWindow -Wait
     $out = [System.IO.File]::ReadAllText($outFile)
     Assert-Equal $true ($out -match '--help-keys') '--help points at --help-keys'
+    Assert-Equal $true ($out -cmatch '--timestamp-mode MODE \[off\][ \t]+Timestamp mode: off, local, elapsed\.') '--help lists timestamp modes and the default'
     Remove-Item $outFile -ErrorAction SilentlyContinue
 
     $keysFile = [System.IO.Path]::GetTempFileName()
@@ -844,6 +845,54 @@ function Test-Timestamps {
     Remove-Item $inFile, $outFile -ErrorAction SilentlyContinue
 }
 
+function Test-TimestampsElapsed {
+    $log = [System.IO.Path]::GetTempFileName()
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $proc = $null
+    try {
+        $listener.Start()
+        $port = $listener.Server.LocalEndPoint.Port
+        $psi = [System.Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $Convey
+        $psi.Arguments = "tcp:127.0.0.1:$port --reconnect --no-xterm --timestamp-mode elapsed --log-recv `"$log`""
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+
+        $previous = 2
+        foreach ($payload in 'first', 'second') {
+            $pending = $listener.AcceptTcpClientAsync()
+            if (-not $pending.Wait(5000)) { Assert-Equal 'accepted' 'timeout' "elapsed timestamps: $payload connection"; return }
+            try {
+                if ($payload -eq 'first') { Start-Sleep -Milliseconds 2200 }
+                $data = [System.Text.Encoding]::ASCII.GetBytes("$payload`n")
+                $stream = $pending.Result.GetStream()
+                $stream.Write($data, 0, $data.Length)
+                $line = $proc.StandardOutput.ReadLineAsync()
+                if (-not $line.Wait(3000)) { Assert-Equal $payload 'timeout' 'elapsed timestamps: received line'; return }
+                $valid = $line.Result -cmatch "^\[\+(\d{2,}):(\d{2}):(\d{2})\] $payload$"
+                Assert-Equal $true $valid "elapsed timestamps: $payload line has elapsed prefix"
+                if ($valid) {
+                    $seconds = 3600 * [int]$Matches[1] + 60 * [int]$Matches[2] + [int]$Matches[3]
+                    Assert-Equal $true ($seconds -ge $previous) "elapsed timestamps: $payload line keeps session time"
+                    $previous = $seconds
+                }
+            } finally {
+                $pending.Result.Dispose()
+            }
+        }
+
+        Stop-Proc $proc
+        $null = $proc.WaitForExit(3000)
+        Assert-Equal "first`nsecond`n" ([System.IO.File]::ReadAllText($log)) 'elapsed timestamps leave receive logs raw'
+    } finally {
+        Stop-Proc $proc
+        $listener.Stop()
+        Remove-Item -LiteralPath $log
+    }
+}
+
 function Test-Hex {
     # hex renders the received stream as a hex dump
     $port = Get-FreePort
@@ -1263,6 +1312,7 @@ $tests = @(
     'Test-ReadOnly'
     'Test-LocalEcho'
     'Test-Timestamps'
+    'Test-TimestampsElapsed'
     'Test-Hex'
     'Test-CtrlAQuit'
     'Test-CustomEscape'

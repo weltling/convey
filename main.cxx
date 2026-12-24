@@ -39,6 +39,7 @@
 #include <io.h>
 
 #include <cstring>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <thread>
@@ -132,6 +133,12 @@ enum convey_eol {
 	convey_eol_raw,
 	convey_eol_lf,
 	convey_eol_crlf
+};
+
+enum convey_timestamp {
+	convey_timestamp_off,
+	convey_timestamp_local,
+	convey_timestamp_elapsed
 };
 
 enum convey_line {
@@ -233,7 +240,7 @@ struct convey_conf {
 	bool verbose;
 	bool no_xterm;
 	bool read_only;
-	bool timestamps;
+	convey_timestamp timestamp;
 	bool hex;
 	convey_eol eol;
 	bool reconnect;
@@ -568,6 +575,7 @@ static convey_setup_status convey_conf_setup(int argc, char **argv)
 	uint32_t reset_ms = 120;
 	double poll = 0.0;
 	bool bridge = false, reconnect = false, no_xterm = false, read_only = false, timestamps = false, hex = false, log_append = false, verbose = false;
+	std::string timestamp_mode = "off";
 	bool wait = false;
 	bool eol_raw = false, eol_lf = false, eol_crlf = false;
 	bool list_ports = false;
@@ -623,6 +631,9 @@ static convey_setup_status convey_conf_setup(int argc, char **argv)
 	app.add_flag("--no-xterm", no_xterm, "Disable xterm support.")->group("General");
 	app.add_flag("--read-only", read_only, "Monitor only and do not send anything to the endpoint.")->group("General");
 	app.add_flag("--timestamps", timestamps, "Prefix each received line with a local time stamp.")->group("General");
+	auto* timestamp_mode_option = app.add_option("--timestamp-mode", timestamp_mode, "Timestamp mode: off, local, elapsed.")
+		->group("General")->option_text("MODE [" + timestamp_mode + "]")
+		->check(CLI::IsMember({"off", "local", "elapsed"}));
 	app.add_flag("--hex", hex, "Show the received stream as a hex dump instead of text.")->group("General");
 	app.add_flag("--local-echo", local_echo, "Echo typed input locally for targets that do not echo.")->group("General");
 	app.add_option("--escape", escape_arg, "Escape key for the ctrl-a commands, for example ^A or ctrl-].")->group("General")->type_name("KEY");
@@ -712,7 +723,11 @@ static convey_setup_status convey_conf_setup(int argc, char **argv)
 	conf.pipe_poll = poll;
 	conf.no_xterm = no_xterm;
 	conf.read_only = read_only;
-	conf.timestamps = timestamps;
+	if (timestamps && !timestamp_mode_option->count()) {
+		timestamp_mode = "local";
+	}
+	conf.timestamp = "elapsed" == timestamp_mode ? convey_timestamp_elapsed
+		: "local" == timestamp_mode ? convey_timestamp_local : convey_timestamp_off;
 	conf.hex = hex;
 	hex_on = hex;
 	if ((eol_raw ? 1 : 0) + (eol_lf ? 1 : 0) + (eol_crlf ? 1 : 0) > 1) {
@@ -1851,15 +1866,30 @@ static bool convey_send_console(const char* buf, DWORD bytes, HANDLE e = nullptr
 	return true;
 }/*}}}*/
 
-static void convey_stamp_lines(const char* buf, DWORD bytes, bool& at_line_start, std::string& out)
+static std::string convey_elapsed_stamp(uint64_t ms)
+{/*{{{*/
+	uint64_t seconds = ms / 1000;
+	char stamp[32];
+	std::snprintf(stamp, sizeof stamp, "[+%02llu:%02u:%02u] ",
+		static_cast<unsigned long long>(seconds / 3600),
+		static_cast<unsigned>((seconds / 60) % 60), static_cast<unsigned>(seconds % 60));
+	return stamp;
+}/*}}}*/
+
+static void convey_stamp_lines(const char* buf, DWORD bytes, bool& at_line_start, std::string& out,
+		convey_timestamp mode, uint64_t session_start)
 {/*{{{*/
 	for (DWORD i = 0; i < bytes; ++i) {
 		if (at_line_start) {
-			SYSTEMTIME st;
-			GetLocalTime(&st);
-			char stamp[16];
-			int n = wsprintfA(stamp, "[%02u:%02u:%02u] ", st.wHour, st.wMinute, st.wSecond);
-			out.append(stamp, n);
+			if (convey_timestamp_elapsed == mode) {
+				out += convey_elapsed_stamp(GetTickCount64() - session_start);
+			} else {
+				SYSTEMTIME st;
+				GetLocalTime(&st);
+				char stamp[16];
+				int n = wsprintfA(stamp, "[%02u:%02u:%02u] ", st.wHour, st.wMinute, st.wSecond);
+				out.append(stamp, n);
+			}
 			at_line_start = false;
 		}
 		out.push_back(buf[i]);
@@ -2427,6 +2457,7 @@ static int convey_run_relay(void)
 
 static int convey_run(int argc, char** argv)
 {/*{{{*/
+	const uint64_t session_start = GetTickCount64();
 	switch (convey_startup(argc, argv)) {
 		case convey_setup_ok:
 			break;
@@ -2564,7 +2595,7 @@ restart:
 
 	stdin_thread = t0.native_handle();
 
-	std::thread t1([]() {
+	std::thread t1([session_start]() {
 		while (true) {
 			if (is_error || shutting_down) {
 				return;
@@ -2601,9 +2632,9 @@ restart:
 					wbuf = hexbuf.data();
 					wbytes = (DWORD)hexbuf.size();
 				}
-				if (conf.timestamps) {
+				if (convey_timestamp_off != conf.timestamp) {
 					static bool ts_line_start = true;
-					convey_stamp_lines(wbuf, wbytes, ts_line_start, tsbuf);
+					convey_stamp_lines(wbuf, wbytes, ts_line_start, tsbuf, conf.timestamp, session_start);
 					wbuf = tsbuf.data();
 					wbytes = (DWORD)tsbuf.size();
 				}

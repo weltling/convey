@@ -144,14 +144,16 @@ For example, `convey.exe --read-only --log boot.log tcp:10.0.0.5:4445`.
 
 # Timestamps
 
-Pass `--timestamps` to prefix each received line with a local time stamp in `[HH:MM:SS]` form. It stamps the stream shown on stdout, which helps correlate boot or hang timing on the host side. The log files are left raw.
+Pass `--timestamps` or `--timestamp-mode local` to prefix each received line with local time in `[HH:MM:SS]` form. Use `--timestamp-mode elapsed` for time since the session started, for example `[+00:01:23]`. Elapsed time includes the initial connection wait and keeps counting across reconnects. Only stdout is stamped. Log files are left raw.
 
-For example, `convey.exe --timestamps tcp:10.0.0.5:4445`.
+Timestamps are off by default. An explicit `--timestamp-mode` takes precedence over `--timestamps`.
+
+For example, `convey.exe --timestamp-mode elapsed tcp:10.0.0.5:4445`.
 
 
 # Hex view
 
-Pass `--hex` to show the received stream as a hex dump instead of text, in the familiar `offset  hex bytes  |ascii|` form. Only the display changes, so the log files stay raw. It combines with `--timestamps`, which stamps each dump row.
+Pass `--hex` to show the received stream as a hex dump instead of text, in the familiar `offset  hex bytes  |ascii|` form. Only the display changes, so the log files stay raw. It combines with either timestamp mode to stamp each dump row.
 
 For example, `convey.exe --hex tcp:10.0.0.5:4445`.
 
