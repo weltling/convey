@@ -515,29 +515,31 @@ function Test-Bridge {
         -PassThru -NoNewWindow
     try {
         Start-Sleep -Milliseconds 600
-        # Bridge opens the TCP transport (accept) before creating the pipe server.
-        $client = [System.Net.Sockets.TcpClient]::new()
-        $client.Connect('127.0.0.1', $port)
-        $tcp = $client.GetStream()
-        Start-Sleep -Milliseconds 400
+        foreach ($session in 1, 2) {
+            $client = [System.Net.Sockets.TcpClient]::new()
+            $pipe = [System.IO.Pipes.NamedPipeClientStream]::new('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut)
+            try {
+                $client.Connect('127.0.0.1', $port)
+                $tcp = $client.GetStream()
+                $pipe.Connect(3000)
 
-        $pipe = [System.IO.Pipes.NamedPipeClientStream]::new('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut)
-        $pipe.Connect(3000)
+                $a = "tcp-to-pipe`r`n"
+                $ab = [System.Text.Encoding]::ASCII.GetBytes($a)
+                $tcp.Write($ab, 0, $ab.Length)
+                Assert-Equal $a (Read-Text $pipe 256 3000) "bridge session ${session}: tcp -> pipe"
 
-        $a = "tcp-to-pipe"
-        $ab = [System.Text.Encoding]::ASCII.GetBytes($a)
-        $tcp.Write($ab, 0, $ab.Length); $tcp.Flush()
-        Start-Sleep -Milliseconds 300
-        Assert-Equal $a (Read-Text $pipe 256 3000) 'bridge: tcp -> pipe'
+                $b = "pipe-to-tcp`r`n"
+                $bb = [System.Text.Encoding]::ASCII.GetBytes($b)
+                $pipe.Write($bb, 0, $bb.Length)
+                Assert-Equal $b (Read-Text $tcp 256 3000) "bridge session ${session}: pipe -> tcp"
 
-        $b = "pipe-to-tcp"
-        $bb = [System.Text.Encoding]::ASCII.GetBytes($b)
-        $pipe.Write($bb, 0, $bb.Length); $pipe.Flush()
-        Start-Sleep -Milliseconds 300
-        Assert-Equal $b (Read-Text $tcp 256 3000) 'bridge: pipe -> tcp'
-
-        $pipe.Close()
-        $client.Close()
+                $client.Close()
+                Assert-Equal '' (Read-Text $pipe 1 3000) "bridge session ${session}: TCP disconnect closes the pipe"
+            } finally {
+                $pipe.Dispose()
+                $client.Dispose()
+            }
+        }
     } finally {
         Stop-Proc $p
     }
@@ -550,9 +552,11 @@ function Test-Relay {
     # before endpoint B, then pump bytes both ways between the two clients.
     $p1 = Get-FreePort
     $p2 = Get-FreePort
-    $p = Start-Process -FilePath $Convey `
-        -ArgumentList "--relay", "tcp-listen:$p1", "tcp-listen:$p2" `
-        -PassThru -NoNewWindow
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $Convey
+    $psi.Arguments = "--relay tcp-listen:$p1 tcp-listen:$p2"
+    $psi.UseShellExecute = $false
+    $p = [System.Diagnostics.Process]::Start($psi)
     try {
         Start-Sleep -Milliseconds 600
         $ca = [System.Net.Sockets.TcpClient]::new()
@@ -578,6 +582,12 @@ function Test-Relay {
         Assert-Equal $b (Read-Text $sa 256 3000) 'relay: B -> A'
 
         $ca.Close()
+        $exited = $p.WaitForExit(3000)
+        Assert-Equal $true $exited 'relay: exits when one peer disconnects'
+        if ($exited) {
+            Assert-Equal 1 $p.ExitCode 'relay: preserves disconnect exit status'
+            Assert-Equal '' (Read-Text $sb 1 3000) 'relay: one disconnect closes the other connection'
+        }
         $cb.Close()
     } finally {
         Stop-Proc $p

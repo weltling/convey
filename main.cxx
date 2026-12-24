@@ -2331,8 +2331,36 @@ static convey_setup_status convey_startup(int argc, char **argv)
 	return convey_setup_ok;
 }/*}}}*/
 
+template <typename DisconnectHandler>
+static void convey_forward_bytes(HANDLE src, HANDLE read_event, bool src_is_socket, HANDLE dst, HANDLE write_event,
+		void (*log)(const char*, DWORD), DisconnectHandler on_disconnect)
+{/*{{{*/
+	while (!is_error && !shutting_down) {
+		char buf[BUF_SIZE];
+		DWORD bytes = 0, er = 0;
+		if (!convey_read_pipe(src, buf, &bytes, read_event, er)) {
+			on_disconnect(src, er);
+			return;
+		}
+		if (!bytes) {
+			if (src_is_socket) {
+				on_disconnect(src, ERROR_SUCCESS);
+				return;
+			}
+			continue;
+		}
+		if (log) {
+			log(buf, bytes);
+		}
+		if (!convey_write_pipe(dst, buf, &bytes, write_event, er)) {
+			on_disconnect(dst, er);
+			return;
+		}
+	}
+}/*}}}*/
+
 // Relay raw bytes in both directions between two endpoints until either side
-// closes or errors. No console, no serial control, just a byte pump.
+// closes or errors. No console or serial control.
 static int convey_run_relay(void)
 {/*{{{*/
 	convey_wsa_init();
@@ -2369,44 +2397,18 @@ static int convey_run_relay(void)
 	HANDLE eb_r = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 	HANDLE eb_w = CreateEvent(nullptr, TRUE, FALSE, nullptr);
 
-	auto fail = [&]() {
+	auto on_disconnect = [&](HANDLE, DWORD) {
 		is_error = true;
 		CancelIoEx(ea.h, nullptr);
 		CancelIoEx(eb.h, nullptr);
 	};
 
-	// A -> B
 	std::thread t_ab([&]() {
-		while (!is_error && !shutting_down) {
-			char buf[BUF_SIZE];
-			DWORD bytes = 0, er2 = 0;
-			bool rc = convey_read_pipe(ea.h, buf, &bytes, ea_r, er2);
-			if (!rc || (ea.is_socket && 0 == bytes)) {
-				fail();
-				return;
-			}
-			if (bytes && !convey_write_pipe(eb.h, buf, &bytes, eb_w, er2)) {
-				fail();
-				return;
-			}
-		}
+		convey_forward_bytes(ea.h, ea_r, ea.is_socket, eb.h, eb_w, nullptr, on_disconnect);
 	});
 
-	// B -> A
 	std::thread t_ba([&]() {
-		while (!is_error && !shutting_down) {
-			char buf[BUF_SIZE];
-			DWORD bytes = 0, er2 = 0;
-			bool rc = convey_read_pipe(eb.h, buf, &bytes, eb_r, er2);
-			if (!rc || (eb.is_socket && 0 == bytes)) {
-				fail();
-				return;
-			}
-			if (bytes && !convey_write_pipe(ea.h, buf, &bytes, ea_w, er2)) {
-				fail();
-				return;
-			}
-		}
+		convey_forward_bytes(eb.h, eb_r, eb.is_socket, ea.h, ea_w, nullptr, on_disconnect);
 	});
 
 	t_ab.join();
@@ -2488,68 +2490,19 @@ restart:
 				<< conf.pipe_path << "'" << std::endl;
 		}
 
-		std::thread b0([]() {
-			while (true) {
-				if (is_error || shutting_down) {
-					return;
-				}
-
-				char buf[BUF_SIZE];
-				DWORD bytes{0}, er{0};
-
-				bool rc = convey_read_pipe(pipe, buf, &bytes, e_pipe_r, er);
-				if (!rc || (convey_transport_is_socket() && 0 == bytes)) {
-					if (!rc && !is_error && convey_report_io_error()) {
-						convey_error(er);
-					}
-					convey_bridge_fail();
-					return;
-				}
-
-				if (bytes) {
-					convey_log_recv(buf, bytes);
-					rc = convey_write_pipe(bpipe, buf, &bytes, e_out, er);
-					if (!rc) {
-						if (!is_error) {
-							convey_error(er);
-						}
-						convey_bridge_fail();
-						return;
-					}
-				}
+		auto on_disconnect = [](HANDLE endpoint, DWORD er) {
+			if (ERROR_SUCCESS != er && !is_error && (endpoint != pipe || convey_report_io_error())) {
+				convey_error(er);
 			}
+			convey_bridge_fail();
+		};
+
+		std::thread b0([&]() {
+			convey_forward_bytes(pipe, e_pipe_r, convey_transport_is_socket(), bpipe, e_out, convey_log_recv, on_disconnect);
 		});
 
-		std::thread b1([]() {
-			while (true) {
-				if (is_error || shutting_down) {
-					return;
-				}
-
-				char buf[BUF_SIZE];
-				DWORD bytes{0}, er{0};
-
-				bool rc = convey_read_pipe(bpipe, buf, &bytes, e_in, er);
-				if (!rc) {
-					if (!is_error) {
-						convey_error(er);
-					}
-					convey_bridge_fail();
-					return;
-				}
-
-				if (bytes) {
-					convey_log_sent(buf, bytes);
-					rc = convey_write_pipe(pipe, buf, &bytes, e_pipe_w, er);
-					if (!rc) {
-						if (!is_error && convey_report_io_error()) {
-							convey_error(er);
-						}
-						convey_bridge_fail();
-						return;
-					}
-				}
-			}
+		std::thread b1([&]() {
+			convey_forward_bytes(bpipe, e_in, false, pipe, e_pipe_w, convey_log_sent, on_disconnect);
 		});
 
 		b0.join();
