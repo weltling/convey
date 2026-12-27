@@ -1,0 +1,166 @@
+import contextlib
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import unittest
+
+
+TIMEOUT = 5
+EXE = Path(sys.argv.pop(1)).resolve()
+
+
+@contextlib.contextmanager
+def convey(*args, stdin=subprocess.PIPE):
+    with subprocess.Popen(
+        [EXE, *args], stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as proc:
+        try:
+            yield proc
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(TIMEOUT)
+
+
+def tcp_listener():
+    listener = socket.create_server(("127.0.0.1", 0))
+    listener.settimeout(TIMEOUT)
+    return listener
+
+
+def unix_listener(path):
+    listener = socket.socket(socket.AF_UNIX)
+    try:
+        listener.bind(str(path))
+        listener.listen()
+        listener.settimeout(TIMEOUT)
+        return listener
+    except OSError:
+        listener.close()
+        raise
+
+
+def read_bytes(fd, length):
+    result = bytearray()
+    deadline = time.monotonic() + TIMEOUT
+    while len(result) < length:
+        if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+            raise TimeoutError(f"Read {result!r}, expected {length} bytes")
+        chunk = os.read(fd, length - len(result))
+        if not chunk:
+            break
+        result.extend(chunk)
+    return bytes(result)
+
+
+class LinuxIntegration(unittest.TestCase):
+    def test_tcp_round_trip(self):
+        with tcp_listener() as listener:
+            port = listener.getsockname()[1]
+            with convey(f"tcp:localhost:{port}") as proc, listener.accept()[0] as peer:
+                tx = b"input\r\n"
+                proc.stdin.write(tx)
+                proc.stdin.close()
+                self.assertEqual(read_bytes(peer.fileno(), len(tx)), tx)
+
+                rx = b"boot\x00\r\n\xff"
+                peer.sendall(rx)
+                peer.shutdown(socket.SHUT_WR)
+                self.assertEqual(read_bytes(proc.stdout.fileno(), len(rx)), rx)
+                self.assertEqual(proc.wait(TIMEOUT), 0)
+
+    def test_unix_wait_reconnect_and_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "peer.sock"
+            log = Path(directory) / "receive.log"
+            log.write_bytes(b"old\n")
+            endpoint = f"unix:{path}"
+            with convey("--wait", "--reconnect", "--read-only", "--log-recv", str(log),
+                        "--log-append", endpoint) as proc:
+                notice = f"convey: waiting for '{endpoint}'\n".encode()
+                self.assertEqual(read_bytes(proc.stderr.fileno(), len(notice)), notice)
+                with unix_listener(path) as listener, listener.accept()[0] as peer:
+                    peer.sendall(b"first\r")
+                    self.assertEqual(read_bytes(proc.stdout.fileno(), 6), b"first\r")
+                    listener.close()
+                    path.unlink()
+
+                notice = b"convey: reconnecting...\n"
+                self.assertEqual(read_bytes(proc.stderr.fileno(), len(notice)), notice)
+                with unix_listener(path) as listener, listener.accept()[0] as peer:
+                    notice = b"convey: reconnected\n"
+                    self.assertEqual(read_bytes(proc.stderr.fileno(), len(notice)), notice)
+                    proc.stdin.write(b"do not forward\x01?")
+                    proc.stdin.flush()
+                    menu = subprocess.check_output([EXE, "--help-keys"])
+                    self.assertEqual(read_bytes(proc.stderr.fileno(), len(menu)), menu)
+                    peer.settimeout(0.2)
+                    with self.assertRaises(socket.timeout):
+                        peer.recv(1)
+                    peer.sendall(b"second\x00\n")
+                    self.assertEqual(read_bytes(proc.stdout.fileno(), 8), b"second\x00\n")
+                    proc.stdin.write(b"\x01q")
+                    proc.stdin.flush()
+                    self.assertEqual(proc.wait(TIMEOUT), 0)
+
+            self.assertEqual(log.read_bytes(), b"old\nfirst\rsecond\x00\n")
+
+    def test_poll_missing_endpoint_expires(self):
+        with tempfile.TemporaryDirectory() as directory:
+            endpoint = f"unix:{Path(directory) / 'missing.sock'}"
+            with convey("--poll", "0.5", endpoint) as proc:
+                _, err = proc.communicate(timeout=TIMEOUT)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(b"waiting for", err)
+                self.assertIn(b"could not connect", err)
+
+    def test_reconnect_stops_after_retry_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "peer.sock"
+            with unix_listener(path) as listener, convey("--reconnect", "--max-retries", "1", f"unix:{path}") as proc:
+                with listener.accept()[0] as peer:
+                    peer.sendall(b"ready")
+                    self.assertEqual(read_bytes(proc.stdout.fileno(), 5), b"ready")
+                    listener.close()
+                    path.unlink()
+                _, err = proc.communicate(timeout=TIMEOUT)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(b"reconnecting...", err)
+                self.assertIn(b"could not connect", err)
+
+    def test_restores_terminal_after_quit_or_signal(self):
+        for stop in ("command", "signal"):
+            with self.subTest(stop=stop), tcp_listener() as listener:
+                master, slave = pty.openpty()
+                try:
+                    original = termios.tcgetattr(slave)
+                    port = listener.getsockname()[1]
+                    with convey(f"tcp:127.0.0.1:{port}", stdin=slave) as proc, listener.accept()[0] as peer:
+                        deadline = time.monotonic() + TIMEOUT
+                        while termios.tcgetattr(slave)[3] & termios.ICANON:
+                            self.assertLess(time.monotonic(), deadline, "Terminal never entered raw mode")
+                            time.sleep(0.01)
+                        os.write(master, b"X\x03")
+                        self.assertEqual(read_bytes(peer.fileno(), 2), b"X\x03")
+                        if stop == "command":
+                            os.write(master, b"\x01q")
+                            expected = 0
+                        else:
+                            proc.send_signal(signal.SIGTERM)
+                            expected = 128 + signal.SIGTERM
+                        self.assertEqual(proc.wait(TIMEOUT), expected)
+                        self.assertEqual(termios.tcgetattr(slave), original)
+                finally:
+                    os.close(master)
+                    os.close(slave)
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

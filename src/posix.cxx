@@ -1,0 +1,479 @@
+#include <fcntl.h>
+#include <glob.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <termios.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <ctime>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <string>
+#include <utility>
+
+#include "cli.h"
+#include "console.h"
+#include "endpoint.h"
+
+using convey_clock = std::chrono::steady_clock;
+class convey_fd {
+	int fd;
+
+public:
+	explicit convey_fd(int value) : fd(value) {}
+	~convey_fd() { if (fd >= 0) close(fd); }
+	convey_fd(const convey_fd&) = delete;
+	convey_fd& operator=(const convey_fd&) = delete;
+	int get() const { return fd; }
+	int release() { return std::exchange(fd, -1); }
+	void reset(int value = -1)
+	{
+		if (fd >= 0) close(fd);
+		fd = value;
+	}
+};
+
+static volatile sig_atomic_t stop_signal = 0;
+static volatile sig_atomic_t signal_write = -1;
+
+static void convey_stop(int sig)
+{
+	int saved = errno;
+	stop_signal = sig;
+	const char byte = 0;
+	write(signal_write, &byte, 1);
+	errno = saved;
+}
+
+static int convey_poll(pollfd* fds, nfds_t count, int timeout)
+{
+	auto deadline = timeout < 0 ? convey_clock::time_point::max()
+		: convey_clock::now() + std::chrono::milliseconds(timeout);
+	while (!stop_signal) {
+		auto left = deadline;
+		int ms = -1;
+		if (left != convey_clock::time_point::max()) {
+			auto duration = std::chrono::ceil<std::chrono::milliseconds>(left - convey_clock::now()).count();
+			ms = static_cast<int>(std::clamp<int64_t>(duration, 0, std::numeric_limits<int>::max()));
+		}
+		int rc = poll(fds, count, ms);
+		if (rc >= 0 || errno != EINTR) return rc;
+	}
+	return 0;
+}
+
+static int convey_error(const char* action)
+{
+	int error = errno;
+	std::cerr << "convey: " << action << ": " << std::strerror(error) << '\n';
+	return 1;
+}
+
+class convey_terminal {
+	termios original{};
+	bool active = false;
+
+public:
+	bool setup()
+	{
+		if (!isatty(STDIN_FILENO)) {
+			return true;
+		}
+		if (tcgetattr(STDIN_FILENO, &original) < 0) {
+			return false;
+		}
+		termios mode = original;
+		cfmakeraw(&mode);
+		mode.c_oflag = original.c_oflag;
+		active = 0 == tcsetattr(STDIN_FILENO, TCSANOW, &mode);
+		return active;
+	}
+
+	~convey_terminal()
+	{
+		if (active && tcsetattr(STDIN_FILENO, TCSANOW, &original) < 0) {
+			convey_error("restore terminal mode");
+		}
+	}
+};
+
+static int convey_tcp_options(int fd)
+{
+	int enabled = 1;
+	if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof enabled) < 0
+			|| setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof enabled) < 0) {
+		return -1;
+	}
+#if defined(TCP_KEEPIDLE) && defined(TCP_KEEPINTVL)
+	int idle = 30, interval = 5;
+	if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle) < 0
+			|| setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof interval) < 0) {
+		return -1;
+	}
+#endif
+	return 0;
+}
+
+static sockaddr_un convey_unix_address(const std::string& path)
+{
+	sockaddr_un address{};
+	address.sun_family = AF_UNIX;
+#ifdef __FreeBSD__
+	address.sun_len = sizeof address;
+#endif
+	std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+	return address;
+}
+
+static int convey_try_address(const sockaddr* address, socklen_t len, int protocol, int signal_fd, int ms)
+{
+	convey_fd sock(socket(address->sa_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, protocol));
+	if (sock.get() < 0) {
+		return -1;
+	}
+	if (connect(sock.get(), address, len) == 0) {
+		return sock.release();
+	}
+	if (EINPROGRESS != errno) {
+		return -1;
+	}
+
+	pollfd fds[] = {{sock.get(), POLLOUT, 0}, {signal_fd, POLLIN, 0}};
+	int rc = convey_poll(fds, 2, ms);
+	if (rc <= 0 || stop_signal) {
+		if (stop_signal || rc == 0) {
+			errno = stop_signal ? EINTR : ETIMEDOUT;
+		}
+		return -1;
+	}
+	int error;
+	socklen_t size = sizeof error;
+	if (getsockopt(sock.get(), SOL_SOCKET, SO_ERROR, &error, &size) < 0) {
+		return -1;
+	}
+	if (error) {
+		errno = error;
+		return -1;
+	}
+	return sock.release();
+}
+
+static int convey_try_connect(const convey_transport_spec& target, int signal_fd, int ms, std::string& error)
+{
+	if (convey_tp_unix_client == target.kind) {
+		auto address = convey_unix_address(target.host);
+		int fd = convey_try_address(reinterpret_cast<const sockaddr*>(&address), sizeof address, 0, signal_fd, ms);
+		if (fd < 0) {
+			error = std::strerror(errno);
+		}
+		return fd;
+	}
+
+	addrinfo hints{}, *addresses = nullptr;
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	std::string host = target.host;
+	if (host.size() > 2 && '[' == host.front() && ']' == host.back()) {
+		host = host.substr(1, host.size() - 2);
+	}
+	int rc = getaddrinfo(host.c_str(), target.port.c_str(), &hints, &addresses);
+	if (rc) {
+		error = EAI_SYSTEM == rc ? std::strerror(errno) : gai_strerror(rc);
+		return -1;
+	}
+	std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> results(addresses, freeaddrinfo);
+	auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+	for (addrinfo* addr = results.get(); addr && !stop_signal; addr = addr->ai_next) {
+		auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+		convey_fd fd(convey_try_address(addr->ai_addr, addr->ai_addrlen, addr->ai_protocol, signal_fd,
+			static_cast<int>(std::max(left, std::chrono::milliseconds::zero()).count())));
+		if (fd.get() >= 0 && convey_tcp_options(fd.get()) == 0) {
+			return fd.release();
+		}
+		error = std::strerror(errno);
+	}
+	return -1;
+}
+
+static int convey_connect(const convey_transport_spec& target, const std::string& endpoint,
+		const convey_console_options& opts, bool reconnecting, int signal_fd)
+{
+	using clock = std::chrono::steady_clock;
+	auto start = clock::now();
+	bool bounded = !reconnecting && !opts.wait && opts.pipe_poll > 0;
+	convey_connection_retry retry(opts, reconnecting);
+	bool first = true;
+	std::string error;
+	while (!stop_signal) {
+		double elapsed = std::chrono::duration<double>(clock::now() - start).count();
+		double left = opts.pipe_poll - elapsed;
+		if (!first && bounded && left <= 0) {
+			break;
+		}
+		int ms = bounded ? static_cast<int>(std::clamp(left * 1000, 0.0, 5000.0)) : 5000;
+		int fd = convey_try_connect(target, signal_fd, ms, error);
+		if (fd >= 0) {
+			return fd;
+		}
+		elapsed = std::chrono::duration<double>(clock::now() - start).count();
+		if (stop_signal || !retry.retry_after_failure(elapsed)) {
+			break;
+		}
+		if (first && !reconnecting) {
+			std::cerr << "convey: waiting for '" << endpoint << "'\n";
+		}
+		first = false;
+		left = opts.pipe_poll - elapsed;
+		pollfd wake{signal_fd, POLLIN, 0};
+		int delay = static_cast<int>(retry.delay());
+		ms = bounded ? static_cast<int>(std::min(left * 1000, static_cast<double>(delay))) : delay;
+		if (convey_poll(&wake, 1, ms) < 0 && !stop_signal) {
+			convey_error("wait for endpoint");
+			return -1;
+		}
+		retry.advance();
+	}
+	if (!stop_signal) {
+		std::cerr << "convey: could not connect to '" << endpoint << "': " << error << '\n';
+	}
+	return -1;
+}
+
+static bool convey_write(int fd, const char* buf, size_t size)
+{
+	while (size && !stop_signal) {
+		ssize_t n = write(fd, buf, size);
+		if (n < 0 && EINTR == errno) {
+			continue;
+		}
+		if (n <= 0) {
+			if (n == 0) {
+				errno = EIO;
+			}
+			return false;
+		}
+		buf += n;
+		size -= static_cast<size_t>(n);
+	}
+	return !size;
+}
+
+enum class convey_session_result { quit, disconnected, socket_error, local_error };
+
+struct convey_features {
+	char escape = '\x01';
+	bool verbose = false;
+};
+
+static void convey_posix_key_help(std::ostream& out)
+{
+	convey_session_keys(out, "\n");
+}
+
+static convey_session_result convey_session(int sock, int signal_fd,
+		const convey_console_options& options,
+		int log,
+		bool& input_open)
+{
+	convey_terminal terminal;
+	if (!terminal.setup()) {
+		convey_error("set terminal mode");
+		return convey_session_result::local_error;
+	}
+	char input[4096], received[4096];
+	bool escape = false;
+	std::string queued;
+	auto command = [&](char key) {
+		switch (key) {
+		case 'q': return false;
+		case '?': convey_posix_key_help(std::cerr); break;
+		default: std::cerr << "convey: unknown session command. Press the escape key then ? for help.\n"; break;
+		}
+		return true;
+	};
+	auto log_bytes = [&](const char* buf, size_t bytes) {
+		if (log < 0 || convey_write(log, buf, bytes)) return true;
+		if (!stop_signal) convey_error("write receive log");
+		return false;
+	};
+	auto display = [](const char* buf, size_t bytes) {
+		if (convey_write(STDOUT_FILENO, buf, bytes)) return true;
+		if (!stop_signal) convey_error("write stdout");
+		return false;
+	};
+	while (!stop_signal) {
+		pollfd fds[] = {
+			{sock, static_cast<short>(POLLIN | (queued.empty() ? 0 : POLLOUT)), 0},
+			{input_open && (queued.empty() || options.read_only) ? STDIN_FILENO : -1, POLLIN, 0},
+			{signal_fd, POLLIN, 0}
+		};
+		int rc = convey_poll(fds, 3, -1);
+		if (stop_signal) {
+			break;
+		}
+		if (rc < 0) {
+			convey_error("poll session");
+			return convey_session_result::local_error;
+		}
+		if (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+			ssize_t n = read(sock, received, sizeof received);
+			if (n == 0) {
+				return convey_session_result::disconnected;
+			}
+			if (n < 0 && EINTR != errno && EAGAIN != errno && EWOULDBLOCK != errno) {
+				convey_error("receive console bytes");
+				return convey_session_result::socket_error;
+			}
+			if (n > 0 && !convey_receive_bytes(received, static_cast<size_t>(n), log_bytes, display)) {
+				return convey_session_result::local_error;
+			}
+		}
+		if (fds[1].revents) {
+			ssize_t n = read(STDIN_FILENO, input, sizeof input);
+			if (n < 0 && EINTR != errno && EAGAIN != errno && EWOULDBLOCK != errno) {
+				convey_error("read stdin");
+				return convey_session_result::local_error;
+			}
+			if (n == 0) {
+				input_open = false;
+			}
+			if (n > 0) {
+				std::string commands;
+				size_t len = convey_filter_escape(input, static_cast<size_t>(n), escape, commands, '\x01');
+				for (char c : commands) {
+					if (!command(c)) return convey_session_result::quit;
+				}
+				if (!options.read_only) {
+					queued.append(input, len);
+				}
+			}
+		}
+		if (!queued.empty() && (fds[0].revents & POLLOUT)) {
+			ssize_t n = write(sock, queued.data(), queued.size());
+			if (n < 0 && EINTR != errno && EAGAIN != errno && EWOULDBLOCK != errno) {
+				convey_error("send console bytes");
+				return convey_session_result::socket_error;
+			}
+			if (n > 0) {
+				queued.erase(0, static_cast<size_t>(n));
+			}
+		}
+	}
+	return convey_session_result::quit;
+}
+
+const char* convey_platform_description()
+{
+	return "IPC through a serial device, a TCP endpoint or a Unix socket.";
+}
+
+static bool convey_parse_endpoint(const std::string& endpoint, convey_transport_spec& out)
+{
+	out = convey_parse_transport(endpoint);
+	if (!out.ok || (out.kind != convey_tp_tcp_client && out.kind != convey_tp_unix_client)) {
+		std::cerr << "convey: unsupported endpoint '" << endpoint << "'. Use TCP or a Unix socket.\n";
+		return false;
+	}
+	if ((out.kind == convey_tp_unix_client || out.kind == convey_tp_unix_server)
+			&& out.host.size() >= sizeof(sockaddr_un::sun_path)) {
+		std::cerr << "convey: Unix socket path is too long\n";
+		return false;
+	}
+	return true;
+}
+
+int convey_platform_run(convey_cli& cli, int argc, char** argv)
+{
+	auto& app = cli.app;
+	convey_features features;
+	app.usage("Usage: convey [options] tcp:<host>:<port>\n"
+		"       convey [options] unix:<path>");
+	cli.add_connection_options()->check(CLI::NonNegativeNumber);
+	cli.add_receive_log();
+	cli.add_log_append();
+	cli.add_read_only();
+	cli.add_help_options();
+	app.add_flag("-v,--verbose", features.verbose, "Print some additional messages.")->group("General");
+	auto setup = cli.parse(argc, argv);
+	if (convey_setup_ok != setup) {
+		return convey_setup_exit_ok == setup ? 0 : 1;
+	}
+	if (cli.help_keys) {
+		convey_posix_key_help(std::cout);
+		return 0;
+	}
+
+	const auto& opts = cli.options;
+	if (!std::isfinite(opts.pipe_poll)) {
+		std::cerr << "convey: --poll must be a finite number of seconds\n";
+		return 1;
+	}
+	int signals[2];
+	if (pipe2(signals, O_NONBLOCK | O_CLOEXEC) < 0) {
+		return convey_error("create signal pipe");
+	}
+	convey_fd signal_reader(signals[0]), signal_writer(signals[1]);
+	signal_write = signal_writer.get();
+	struct sigaction action{};
+	sigemptyset(&action.sa_mask);
+	action.sa_handler = convey_stop;
+	if (sigaction(SIGINT, &action, nullptr) < 0 || sigaction(SIGTERM, &action, nullptr) < 0) {
+		return convey_error("install signal handler");
+	}
+	action.sa_handler = SIG_IGN;
+	if (sigaction(SIGPIPE, &action, nullptr) < 0) {
+		return convey_error("ignore SIGPIPE");
+	}
+
+	const auto& endpoint = cli.target;
+	convey_transport_spec target{};
+	if (!convey_parse_endpoint(endpoint, target)) return 1;
+
+
+	convey_fd log(opts.log_recv_path.empty() ? -1 : open(opts.log_recv_path.c_str(),
+		O_WRONLY | O_CREAT | O_CLOEXEC | (opts.log_append ? O_APPEND : O_TRUNC), 0666));
+	if (!opts.log_recv_path.empty() && log.get() < 0) return convey_error("open receive log");
+	bool input_open = true;
+	return convey_run_sessions(opts.reconnect, [&](bool reconnecting) -> convey_session_outcome {
+		if (stop_signal) {
+			return {128 + static_cast<int>(stop_signal), false};
+		}
+		if (reconnecting) {
+			std::cerr << "convey: reconnecting...\n";
+		}
+		if (features.verbose) std::cerr << "convey: opening '" << endpoint << "'\n";
+		convey_fd sock(convey_connect(target, endpoint, opts, reconnecting, signal_reader.get()));
+		if (sock.get() < 0) {
+			if (stop_signal) return {128 + static_cast<int>(stop_signal), false};
+			return {1, false};
+		}
+		if (reconnecting) {
+			std::cerr << "convey: reconnected\n";
+		}
+		auto result = convey_session(sock.get(), signal_reader.get(), opts,
+			log.get(), input_open);
+		if (stop_signal) {
+			return {128 + static_cast<int>(stop_signal), false};
+		}
+		switch (result) {
+		case convey_session_result::disconnected: return {0, true};
+		case convey_session_result::socket_error: return {1, true};
+		case convey_session_result::local_error: return {1, false};
+		case convey_session_result::quit: return {0, false};
+		}
+		std::cerr << "convey: invalid session result\n";
+		return {1, false};
+	});
+}
