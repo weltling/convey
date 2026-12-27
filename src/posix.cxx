@@ -29,6 +29,13 @@
 #include "posix_serial.h"
 
 using convey_clock = std::chrono::steady_clock;
+static auto automation_deadline = convey_clock::time_point::max();
+
+static bool convey_timed_out()
+{
+	return convey_clock::now() >= automation_deadline;
+}
+
 class convey_fd {
 	int fd;
 
@@ -63,7 +70,7 @@ static int convey_poll(pollfd* fds, nfds_t count, int timeout)
 	auto deadline = timeout < 0 ? convey_clock::time_point::max()
 		: convey_clock::now() + std::chrono::milliseconds(timeout);
 	while (!stop_signal) {
-		auto left = deadline;
+		auto left = std::min(deadline, automation_deadline);
 		int ms = -1;
 		if (left != convey_clock::time_point::max()) {
 			auto duration = std::chrono::ceil<std::chrono::milliseconds>(left - convey_clock::now()).count();
@@ -216,7 +223,7 @@ static int convey_accept(const convey_transport_spec& target, convey_listener& l
 	if (listener.fd.get() < 0 && !convey_listen(target, listener, error)) return -1;
 	pollfd fds[] = {{listener.fd.get(), POLLIN, 0}, {signal_fd, POLLIN, 0}};
 	int rc = convey_poll(fds, 2, ms);
-	if (rc <= 0 || stop_signal) {
+	if (rc <= 0 || stop_signal || convey_timed_out()) {
 		error = rc < 0 ? std::strerror(errno) : "accept timed out";
 		return -1;
 	}
@@ -296,7 +303,7 @@ static int convey_try_connect(const convey_transport_spec& target, convey_listen
 	}
 	std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> results(addresses, freeaddrinfo);
 	auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
-	for (addrinfo* addr = results.get(); addr && !stop_signal; addr = addr->ai_next) {
+	for (addrinfo* addr = results.get(); addr && !stop_signal && !convey_timed_out(); addr = addr->ai_next) {
 		auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
 		convey_fd fd(convey_try_address(addr->ai_addr, addr->ai_addrlen, addr->ai_protocol, signal_fd,
 			static_cast<int>(std::max(left, std::chrono::milliseconds::zero()).count())));
@@ -317,7 +324,7 @@ static int convey_connect(const convey_transport_spec& target, const std::string
 	convey_connection_retry retry(opts, reconnecting);
 	bool first = true;
 	std::string error;
-	while (!stop_signal) {
+	while (!stop_signal && !convey_timed_out()) {
 		double elapsed = std::chrono::duration<double>(clock::now() - start).count();
 		double left = opts.pipe_poll - elapsed;
 		if (!first && bounded && left <= 0) {
@@ -330,7 +337,7 @@ static int convey_connect(const convey_transport_spec& target, const std::string
 			return fd;
 		}
 		elapsed = std::chrono::duration<double>(clock::now() - start).count();
-		if (stop_signal || !retry.retry_after_failure(elapsed)) {
+		if (stop_signal || convey_timed_out() || !retry.retry_after_failure(elapsed)) {
 			break;
 		}
 		if (first && !reconnecting) {
@@ -347,7 +354,7 @@ static int convey_connect(const convey_transport_spec& target, const std::string
 		}
 		retry.advance();
 	}
-	if (!stop_signal) {
+	if (!stop_signal && !convey_timed_out()) {
 		std::cerr << "convey: could not connect to '" << endpoint << "': " << error << '\n';
 	}
 	return -1;
@@ -376,13 +383,14 @@ enum class convey_session_result { quit, disconnected, socket_error, local_error
 
 struct convey_features {
 	convey_serial_options serial;
-	std::string log, log_send;
-	std::string timestamp_pattern;
+	std::string log, log_send, send_file, send_init, timestamp_pattern;
+	std::regex exit_pattern;
+	std::vector<convey_expect_step> steps;
+	unsigned send_delay = 0, exit_timeout = 0, expect_timeout = 0;
 	char escape = '\x01';
 	convey_eol eol = convey_eol_auto;
 	convey_timestamp timestamp = convey_timestamp_off;
-	bool verbose = false;
-	bool iso8601 = false, hex = false, echo = false, no_xterm = false;
+	bool iso8601 = false, hex = false, echo = false, no_xterm = false, verbose = false, have_exit = false;
 };
 
 struct convey_logs {
@@ -455,6 +463,57 @@ struct convey_logs {
 			enabled = !enabled;
 			std::cerr << "convey: logging " << (enabled ? "on" : "off") << '\n';
 		}
+	}
+};
+
+struct convey_automation {
+	convey_clock::time_point start = convey_clock::now();
+	convey_clock::time_point exit_at = convey_clock::time_point::max();
+	convey_clock::time_point expect_at = convey_clock::time_point::max();
+	std::string exit_input, expect_input;
+	size_t step = 0;
+	bool matched = false;
+
+	explicit convey_automation(const convey_features& opts)
+	{
+		if (opts.have_exit && opts.exit_timeout) exit_at = start + std::chrono::seconds(opts.exit_timeout);
+		if (!opts.steps.empty() && opts.expect_timeout) expect_at = start + std::chrono::seconds(opts.expect_timeout);
+		update_deadline();
+	}
+
+	void update_deadline() const { automation_deadline = std::min(exit_at, expect_at); }
+
+	void feed(const convey_features& opts, const char* buf, size_t size, bool read_only, std::string& output)
+	{
+		if (opts.have_exit && convey_match_feed(exit_input, opts.exit_pattern, buf, size)) {
+			matched = true;
+			std::cerr << "convey: --exit-on matched\n";
+			return;
+		}
+		if (step < opts.steps.size() && convey_match_feed(expect_input, opts.steps[step].re, buf, size)) {
+			if (!read_only) output += opts.steps[step].reply;
+			++step;
+			expect_input.clear();
+			if (step == opts.steps.size()) {
+				expect_at = convey_clock::time_point::max();
+				update_deadline();
+				std::cerr << "convey: expect sequence complete\n";
+			}
+		}
+	}
+
+	int exit_status(const convey_features& opts) const
+	{
+		if (matched) return 0;
+		if (convey_timed_out()) {
+			std::cerr << "convey: " << (exit_at <= expect_at ? "--exit-on" : "--expect sequence") << " timed out\n";
+			return 2;
+		}
+		if ((opts.have_exit && !matched) || step < opts.steps.size()) {
+			std::cerr << "convey: session ended before the requested match\n";
+			return 1;
+		}
+		return 0;
 	}
 };
 
@@ -536,14 +595,93 @@ static void convey_posix_key_help(std::ostream& out)
 		"  b   send a serial BREAK", "  r   pulse the serial DTR line to reset",
 		"  m   show the modem line status", "  h   toggle the hex view",
 		"  t   toggle timestamps", "  e   toggle local echo", "  l   toggle logging",
-		"  c   clear the screen", "  .   show connection status"
+		"  c   clear the screen", "  x   send a file", "  .   show connection status"
 	});
 }
 
+class convey_file_send {
+	std::string bytes;
+	size_t offset = 0;
+	size_t pending = 0;
+	bool end_of_line = false;
+	convey_clock::time_point resume = convey_clock::time_point::min();
+
+public:
+	bool active() const { return offset < bytes.size() || pending != 0; }
+
+	void start(const std::string& path, const convey_features& opts, bool read_only)
+	{
+		if (read_only) {
+			std::cerr << "convey: cannot send a file in read only mode\n";
+			return;
+		}
+		if (active()) {
+			std::cerr << "convey: a file send is already active\n";
+			return;
+		}
+		convey_fd input(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+		if (input.get() < 0) {
+			std::cerr << "convey: cannot open '" << path << "'\n";
+			return;
+		}
+		struct stat file;
+		if (fstat(input.get(), &file) < 0 || !S_ISREG(file.st_mode)) {
+			std::cerr << "convey: expected a regular file at '" << path << "'\n";
+			return;
+		}
+		std::string data;
+		char buf[4096];
+		while (!stop_signal) {
+			ssize_t n = read(input.get(), buf, sizeof buf);
+			if (n < 0 && errno == EINTR) continue;
+			if (n < 0) {
+				std::cerr << "convey: cannot read '" << path << "'\n";
+				return;
+			}
+			if (!n) break;
+			data.append(buf, static_cast<size_t>(n));
+		}
+		if (stop_signal) return;
+		bytes = convey_encode_eol(data.data(), data.size(), opts.eol, opts.no_xterm);
+		offset = 0;
+		resume = convey_clock::time_point::min();
+	}
+
+	int fill(std::string& out, unsigned delay)
+	{
+		if (offset == bytes.size() || !out.empty()) return -1;
+		auto now = convey_clock::now();
+		if (now < resume) {
+			auto ms = std::chrono::ceil<std::chrono::milliseconds>(resume - now).count();
+			return static_cast<int>(std::min<int64_t>(ms, std::numeric_limits<int>::max()));
+		}
+		size_t count = std::min<size_t>(4096, bytes.size() - offset);
+		end_of_line = false;
+		if (delay) {
+			const char* lf = static_cast<const char*>(std::memchr(bytes.data() + offset, '\n', count));
+			if (lf) {
+				count = static_cast<size_t>(lf - (bytes.data() + offset)) + 1;
+				end_of_line = true;
+			}
+		}
+		out.assign(bytes, offset, count);
+		pending = count;
+		offset += count;
+		return -1;
+	}
+
+	void wrote(size_t count, unsigned delay)
+	{
+		if (!pending) return;
+		pending -= std::min(pending, count);
+		if (!pending && end_of_line) resume = convey_clock::now() + std::chrono::milliseconds(delay);
+	}
+};
+
 static convey_session_result convey_session(int sock, int signal_fd, const convey_transport_spec& target,
 		const std::string& endpoint, const convey_console_options& options, convey_features& opts,
-		convey_logs& logs,
-		convey_display_state& view, bool& input_open, convey_clock::time_point session_start)
+		convey_logs& logs, convey_automation& automation, convey_display_state& view, bool& input_open,
+		bool& file_sent)
 {
 	convey_terminal terminal;
 	if (!terminal.setup(opts.no_xterm)) {
@@ -555,7 +693,13 @@ static convey_session_result convey_session(int sock, int signal_fd, const conve
 	}
 	char input[4096], received[4096];
 	bool escape = false;
-	std::string queued;
+	bool prompt = false;
+	std::string path, queued = options.read_only ? "" : opts.send_init;
+	convey_file_send file;
+	if (!file_sent && !opts.send_file.empty()) {
+		file_sent = true;
+		file.start(opts.send_file, opts, options.read_only);
+	}
 	bool serial = !convey_socket_transport(target.kind);
 	auto connected = convey_clock::now();
 	auto status = [&]() {
@@ -579,6 +723,19 @@ static convey_session_result convey_session(int sock, int signal_fd, const conve
 		case 'e': opts.echo = !opts.echo; std::cerr << "convey: local echo " << (opts.echo ? "on" : "off") << '\n'; break;
 		case 'l': logs.toggle(); break;
 		case 'c': if (isatty(STDOUT_FILENO) && !opts.no_xterm) std::cout << "\x1b[2J\x1b[3J\x1b[H" << std::flush; break;
+		case 'x':
+			if (options.read_only) {
+				std::cerr << "convey: cannot send a file in read only mode\n";
+			} else if (isatty(STDIN_FILENO)) {
+				prompt = true;
+				path.clear();
+				std::cerr << "\nsend file: ";
+			} else if (!opts.send_file.empty()) {
+				file.start(opts.send_file, opts, false);
+			} else {
+				std::cerr << "convey: no file to send\n";
+			}
+			break;
 		case 'm':
 			if (!serial) {
 				std::cerr << "convey: modem status is only supported on a serial port\n";
@@ -634,18 +791,20 @@ static convey_session_result convey_session(int sock, int signal_fd, const conve
 	};
 	auto display = [&](const char* buf, size_t bytes) {
 		view.received += bytes;
-		if (convey_display(buf, bytes, opts, view, session_start)) return true;
+		automation.feed(opts, buf, bytes, options.read_only, queued);
+		if (automation.matched || convey_display(buf, bytes, opts, view, automation.start)) return true;
 		if (!stop_signal) convey_error("write stdout");
 		return false;
 	};
-	while (!stop_signal) {
+	while (!stop_signal && !convey_timed_out()) {
+		int timeout = file.fill(queued, opts.send_delay);
 		pollfd fds[] = {
 			{sock, static_cast<short>(POLLIN | (queued.empty() ? 0 : POLLOUT)), 0},
 			{input_open && (queued.empty() || options.read_only) ? STDIN_FILENO : -1, POLLIN, 0},
 			{signal_fd, POLLIN, 0}
 		};
-		int rc = convey_poll(fds, 3, -1);
-		if (stop_signal) {
+		int rc = convey_poll(fds, 3, timeout);
+		if (stop_signal || convey_timed_out()) {
 			break;
 		}
 		if (rc < 0) {
@@ -655,15 +814,18 @@ static convey_session_result convey_session(int sock, int signal_fd, const conve
 		if (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
 			ssize_t n = read(sock, received, sizeof received);
 			if (n == 0) {
+				if (file.active()) std::cerr << "convey: send canceled: connection closed\n";
 				return convey_session_result::disconnected;
 			}
 			if (n < 0 && EINTR != errno && EAGAIN != errno && EWOULDBLOCK != errno) {
 				convey_error("receive console bytes");
+				if (file.active()) std::cerr << "convey: send canceled: connection closed\n";
 				return convey_session_result::socket_error;
 			}
 			if (n > 0 && !convey_receive_bytes(received, static_cast<size_t>(n), log_bytes, display)) {
 				return convey_session_result::local_error;
 			}
+			if (automation.matched) return convey_session_result::quit;
 		}
 		if (fds[1].revents) {
 			ssize_t n = read(STDIN_FILENO, input, sizeof input);
@@ -676,11 +838,32 @@ static convey_session_result convey_session(int sock, int signal_fd, const conve
 			}
 			if (n > 0) {
 				std::string commands;
-				size_t len = convey_filter_escape(input, static_cast<size_t>(n), escape, commands, opts.escape);
-				for (char c : commands) {
-					if (!command(c)) return convey_session_result::quit;
+				size_t len = static_cast<size_t>(n);
+				if (!prompt) {
+					len = convey_filter_escape(input, len, escape, commands, opts.escape);
+					for (char c : commands) {
+						if (!command(c)) return convey_session_result::quit;
+					}
 				}
-				if (!options.read_only) {
+				if (prompt) {
+					for (size_t i = 0; i < len && prompt; ++i) {
+						char c = input[i];
+						if (c == '\r' || c == '\n') {
+							std::cerr << '\n';
+							if (!path.empty()) file.start(path, opts, options.read_only);
+							prompt = false;
+						} else if (c == '\x03' || c == '\x1b') {
+							std::cerr << "\nconvey: file prompt canceled\n";
+							prompt = false;
+						} else if ((c == '\b' || c == '\x7f') && !path.empty()) {
+							path.pop_back();
+							std::cerr << "\b \b";
+						} else if (static_cast<unsigned char>(c) >= 0x20 && c != '\x7f' && path.size() < 4096) {
+							path.push_back(c);
+							std::cerr << c;
+						}
+					}
+				} else if (!options.read_only) {
 					if (opts.echo) {
 						std::string echo;
 						for (size_t i = 0; i < len; ++i) echo += input[i] == '\r' ? "\r\n" : std::string(1, input[i]);
@@ -696,6 +879,7 @@ static convey_session_result convey_session(int sock, int signal_fd, const conve
 			ssize_t n = write(sock, queued.data(), queued.size());
 			if (n < 0 && EINTR != errno && EAGAIN != errno && EWOULDBLOCK != errno) {
 				convey_error("send console bytes");
+				if (file.active()) std::cerr << "convey: send canceled: connection closed\n";
 				return convey_session_result::socket_error;
 			}
 			if (n > 0) {
@@ -704,6 +888,7 @@ static convey_session_result convey_session(int sock, int signal_fd, const conve
 					return convey_session_result::local_error;
 				}
 				view.sent += static_cast<size_t>(n);
+				file.wrote(static_cast<size_t>(n), opts.send_delay);
 				queued.erase(0, static_cast<size_t>(n));
 			}
 		}
@@ -813,6 +998,7 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 	std::string device;
 	std::vector<std::string> relay;
 	bool list_ports = false;
+	convey_automation_cli automation_args;
 	convey_display_cli display;
 	app.usage("Usage: convey [options] /dev/<serial device>\n"
 		"       convey [options] tcp:<host>:<port>\n"
@@ -823,6 +1009,7 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 	app.add_option("-d,--dev", device, "Path to the serial device.")->group("Connection")->type_name("PATH");
 	cli.add_connection_options()->check(CLI::NonNegativeNumber);
 	app.add_flag("--list-serial-ports", list_ports, "List available serial ports and exit.")->group("Connection");
+	automation_args.add_options(app);
 	app.add_option("-b,--baud", serial.baud, "Baud rate in bps for serial, a standard or custom rate the device supports.")->group("Serial")->capture_default_str()->type_name("RATE")->check(CLI::PositiveNumber);
 	app.add_option("--byte-size", serial.byte_size, "The number of bits in a byte.")->group("Serial")->capture_default_str()->type_name("BITS")->check(CLI::Range(5u, 8u));
 	app.add_option("--parity", serial.parity, "Parity scheme: even, mark, no, odd, space.")->group("Serial")->capture_default_str()->type_name("SCHEME")
@@ -893,19 +1080,25 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 			return 1;
 		}
 	}
-	if (!display.decode(features.timestamp, features.iso8601, features.timestamp_pattern, features.eol, features.escape)) {
+	if (!display.decode(features.timestamp, features.iso8601, features.timestamp_pattern, features.eol, features.escape)
+			|| !automation_args.decode(features.send_init, features.exit_pattern, features.steps)) {
 		return 1;
 	}
 	features.hex = display.hex;
 	features.echo = display.local_echo;
+	features.have_exit = !automation_args.pattern.empty();
+	features.exit_timeout = automation_args.exit_timeout;
+	features.expect_timeout = automation_args.expect_timeout;
+	features.send_file = std::move(automation_args.send_file);
+	features.send_delay = automation_args.send_delay;
 
 	convey_logs logs;
 	if (!logs.open_files(features, opts)) return 1;
-	auto session_start = convey_clock::now();
+	convey_automation automation(features);
 	convey_display_state view;
 	view.timestamps = features.timestamp != convey_timestamp_off;
 	convey_listener listener;
-	bool input_open = true;
+	bool input_open = true, file_sent = false;
 	return convey_run_sessions(opts.reconnect, [&](bool reconnecting) -> convey_session_outcome {
 		if (stop_signal) {
 			return {128 + static_cast<int>(stop_signal), false};
@@ -917,7 +1110,7 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 		convey_fd sock(convey_connect(target, endpoint, listener, opts, reconnecting, signal_reader.get()));
 		if (sock.get() < 0) {
 			if (stop_signal) return {128 + static_cast<int>(stop_signal), false};
-			return {1, false};
+			return {convey_timed_out() ? automation.exit_status(features) : 1, false};
 		}
 		if (target.kind == convey_tp_serial) {
 			if (!convey_serial_setup(sock.get(), serial)) return {convey_error("configure serial port"), false};
@@ -932,15 +1125,15 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 			std::cerr << "convey: reconnected\n";
 		}
 		auto result = convey_session(sock.get(), signal_reader.get(), target, endpoint, opts, features,
-			logs, view, input_open, session_start);
+			logs, automation, view, input_open, file_sent);
 		if (stop_signal) {
 			return {128 + static_cast<int>(stop_signal), false};
 		}
 		switch (result) {
-		case convey_session_result::disconnected: return {0, true};
+		case convey_session_result::disconnected: return {opts.reconnect ? 0 : automation.exit_status(features), true};
 		case convey_session_result::socket_error: return {1, true};
 		case convey_session_result::local_error: return {1, false};
-		case convey_session_result::quit: return {0, false};
+		case convey_session_result::quit: return {automation.exit_status(features), false};
 		}
 		std::cerr << "convey: invalid session result\n";
 		return {1, false};

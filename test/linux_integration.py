@@ -249,24 +249,47 @@ class LinuxIntegration(unittest.TestCase):
             os.close(master)
             os.close(slave)
 
-    def test_directional_logs(self):
+    def test_pattern_match_reply_and_raw_logs(self):
         with tempfile.TemporaryDirectory() as directory, tcp_listener() as listener:
             port = listener.getsockname()[1]
             rx = Path(directory) / "rx"
             tx = Path(directory) / "tx"
             log = Path(directory) / "log"
-            with convey("--log", str(log), "--log-recv", str(rx), "--log-send", str(tx),
-                        f"tcp:127.0.0.1:{port}") as proc, listener.accept()[0] as peer:
-                proc.stdin.write(b"hello\r")
-                proc.stdin.flush()
-                self.assertEqual(read_bytes(peer.fileno(), 6), b"hello\r")
-                peer.sendall(b"READY\r\n")
-                self.assertEqual(read_bytes(proc.stdout.fileno(), 7), b"READY\r\n")
-                peer.shutdown(socket.SHUT_WR)
-                self.assertEqual(proc.wait(TIMEOUT), 0)
-            self.assertEqual(rx.read_bytes(), b"READY\r\n")
-            self.assertEqual(tx.read_bytes(), b"hello\r")
-            self.assertEqual(log.read_bytes(), b"> hello\r< READY\r\n")
+            with convey("--send-init", "hello\\r", "--expect", "prompt>", "--reply", "go\\r",
+                        "--exit-on", "READY", "--exit-timeout", "3", "--log", str(log),
+                        "--log-recv", str(rx), "--log-send", str(tx), f"tcp:127.0.0.1:{port}") as proc:
+                with listener.accept()[0] as peer:
+                    self.assertEqual(read_bytes(peer.fileno(), 6), b"hello\r")
+                    peer.sendall(b"pro")
+                    self.assertEqual(read_bytes(proc.stdout.fileno(), 3), b"pro")
+                    peer.sendall(b"mpt>")
+                    self.assertEqual(read_bytes(peer.fileno(), 3), b"go\r")
+                    peer.sendall(b"READY\r\n")
+                    self.assertEqual(proc.wait(TIMEOUT), 0)
+            self.assertEqual(rx.read_bytes(), b"prompt>READY\r\n")
+            self.assertEqual(tx.read_bytes(), b"hello\rgo\r")
+            self.assertIn(b"> hello\r", log.read_bytes())
+            self.assertIn(b"< READY\r\n", log.read_bytes())
+
+    def test_missing_marker_does_not_pass(self):
+        for timeout in (False, True):
+            with self.subTest(timeout=timeout), tcp_listener() as listener:
+                port = listener.getsockname()[1]
+                with convey("--exit-on", "READY", "--exit-timeout", "1", f"tcp:127.0.0.1:{port}") as proc:
+                    with listener.accept()[0] as peer:
+                        peer.sendall(b"starting\n")
+                        self.assertEqual(read_bytes(proc.stdout.fileno(), 9), b"starting\n")
+                        if not timeout:
+                            peer.shutdown(socket.SHUT_WR)
+                        self.assertEqual(proc.wait(TIMEOUT), 2 if timeout else 1)
+
+    def test_marker_deadline_includes_startup_wait(self):
+        with tempfile.TemporaryDirectory() as directory:
+            endpoint = f"unix:{Path(directory) / 'missing.sock'}"
+            with convey("--wait", "--exit-on", "READY", "--exit-timeout", "1", endpoint) as proc:
+                _, err = proc.communicate(timeout=TIMEOUT)
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn(b"--exit-on timed out", err)
 
     def test_timestamps_hex_and_custom_escape(self):
         with tcp_listener() as listener:
@@ -285,6 +308,40 @@ class LinuxIntegration(unittest.TestCase):
                     proc.stdin.write(b"\x1dq")
                     proc.stdin.flush()
                     self.assertEqual(proc.wait(TIMEOUT), 0)
+
+    def test_send_file_and_line_translation(self):
+        with tempfile.TemporaryDirectory() as directory, tcp_listener() as listener:
+            path = Path(directory) / "data"
+            path.write_bytes(b"one\ntwo\n")
+            port = listener.getsockname()[1]
+            with convey("--send-file", str(path), "--send-delay", "10", "--crlf",
+                        f"tcp:127.0.0.1:{port}") as proc, listener.accept()[0] as peer:
+                self.assertEqual(read_bytes(peer.fileno(), 10), b"one\r\ntwo\r\n")
+                proc.stdin.write(b"next\n")
+                proc.stdin.flush()
+                self.assertEqual(read_bytes(peer.fileno(), 6), b"next\r\n")
+                peer.shutdown(socket.SHUT_WR)
+                self.assertEqual(proc.wait(TIMEOUT), 0)
+
+    def test_file_send_cancels_on_reconnect(self):
+        with tempfile.TemporaryDirectory() as directory, tcp_listener() as listener:
+            path = Path(directory) / "data"
+            path.write_bytes(b"one\ntwo\n")
+            port = listener.getsockname()[1]
+            with convey("--send-file", str(path), "--send-delay", "500", "--reconnect",
+                        f"tcp:127.0.0.1:{port}") as proc:
+                with listener.accept()[0] as first:
+                    self.assertEqual(read_bytes(first.fileno(), 4), b"one\n")
+                with listener.accept()[0] as second:
+                    second.settimeout(0.75)
+                    with self.assertRaises(socket.timeout):
+                        second.recv(1)
+                    proc.stdin.write(b"\x01q")
+                    proc.stdin.flush()
+                    _, err = proc.communicate(timeout=TIMEOUT)
+                    self.assertEqual(proc.returncode, 0)
+                    self.assertIn(b"send canceled", err)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
