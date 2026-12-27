@@ -249,6 +249,25 @@ class LinuxIntegration(unittest.TestCase):
             os.close(master)
             os.close(slave)
 
+    def test_directional_logs(self):
+        with tempfile.TemporaryDirectory() as directory, tcp_listener() as listener:
+            port = listener.getsockname()[1]
+            rx = Path(directory) / "rx"
+            tx = Path(directory) / "tx"
+            log = Path(directory) / "log"
+            with convey("--log", str(log), "--log-recv", str(rx), "--log-send", str(tx),
+                        f"tcp:127.0.0.1:{port}") as proc, listener.accept()[0] as peer:
+                proc.stdin.write(b"hello\r")
+                proc.stdin.flush()
+                self.assertEqual(read_bytes(peer.fileno(), 6), b"hello\r")
+                peer.sendall(b"READY\r\n")
+                self.assertEqual(read_bytes(proc.stdout.fileno(), 7), b"READY\r\n")
+                peer.shutdown(socket.SHUT_WR)
+                self.assertEqual(proc.wait(TIMEOUT), 0)
+            self.assertEqual(rx.read_bytes(), b"READY\r\n")
+            self.assertEqual(tx.read_bytes(), b"hello\r")
+            self.assertEqual(log.read_bytes(), b"> hello\r< READY\r\n")
+
     def test_timestamps_hex_and_custom_escape(self):
         with tcp_listener() as listener:
             port = listener.getsockname()[1]

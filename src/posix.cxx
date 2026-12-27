@@ -376,12 +376,86 @@ enum class convey_session_result { quit, disconnected, socket_error, local_error
 
 struct convey_features {
 	convey_serial_options serial;
+	std::string log, log_send;
 	std::string timestamp_pattern;
 	char escape = '\x01';
 	convey_eol eol = convey_eol_auto;
 	convey_timestamp timestamp = convey_timestamp_off;
 	bool verbose = false;
 	bool iso8601 = false, hex = false, echo = false, no_xterm = false;
+};
+
+struct convey_logs {
+	convey_fd session{-1}, receive{-1}, send{-1};
+	bool enabled = true;
+
+	bool open_files(const convey_features& opts, const convey_console_options& shared)
+	{
+		const std::pair<convey_fd*, const std::string*> files[] = {
+			{&session, &opts.log}, {&receive, &shared.log_recv_path}, {&send, &opts.log_send}
+		};
+		struct stat opened[3];
+		size_t count = 0;
+		for (const auto& file : files) {
+			if (file.second->empty()) continue;
+			file.first->reset(open(file.second->c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NONBLOCK, 0666));
+			if (file.first->get() < 0 || fstat(file.first->get(), &opened[count]) < 0) {
+				convey_error("open log");
+				return false;
+			}
+			for (size_t i = 0; i < count; ++i) {
+				if (opened[i].st_dev == opened[count].st_dev && opened[i].st_ino == opened[count].st_ino) {
+					std::cerr << "convey: the log options must each use a different file\n";
+					return false;
+				}
+			}
+			++count;
+		}
+		if (!shared.log_append) {
+			size_t index = 0;
+			for (const auto& file : files) {
+				if (file.first->get() < 0) continue;
+				if (S_ISREG(opened[index++].st_mode) && ftruncate(file.first->get(), 0) < 0) {
+					convey_error("truncate log");
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	bool record(const char* data, size_t bytes, bool sent)
+	{
+		if (!enabled) return true;
+		int raw = sent ? send.get() : receive.get();
+		if (raw >= 0 && !convey_write(raw, data, bytes)) return false;
+		if (session.get() < 0) return true;
+		auto record = convey_log_session_record(data, bytes, sent);
+		return convey_write(session.get(), record.data(), record.size());
+	}
+
+	void toggle()
+	{
+		if (session.get() < 0 && receive.get() < 0 && send.get() < 0) {
+			char name[48];
+			std::time_t now = std::time(nullptr);
+			std::tm local;
+			if (!localtime_r(&now, &local) || !std::strftime(name, sizeof name, "convey-%Y%m%d-%H%M%S.log", &local)) {
+				std::cerr << "convey: could not format automatic log name\n";
+				return;
+			}
+			session.reset(open(name, O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0666));
+			if (session.get() < 0) {
+				convey_error("open automatic log");
+				return;
+			}
+			enabled = true;
+			std::cerr << "convey: logging to " << name << '\n';
+		} else {
+			enabled = !enabled;
+			std::cerr << "convey: logging " << (enabled ? "on" : "off") << '\n';
+		}
+	}
 };
 
 static void convey_append_stamp(std::string& out, const convey_features& opts, convey_clock::time_point start)
@@ -461,14 +535,14 @@ static void convey_posix_key_help(std::ostream& out)
 	convey_session_keys(out, "\n", {
 		"  b   send a serial BREAK", "  r   pulse the serial DTR line to reset",
 		"  m   show the modem line status", "  h   toggle the hex view",
-		"  t   toggle timestamps", "  e   toggle local echo",
+		"  t   toggle timestamps", "  e   toggle local echo", "  l   toggle logging",
 		"  c   clear the screen", "  .   show connection status"
 	});
 }
 
 static convey_session_result convey_session(int sock, int signal_fd, const convey_transport_spec& target,
 		const std::string& endpoint, const convey_console_options& options, convey_features& opts,
-		int log,
+		convey_logs& logs,
 		convey_display_state& view, bool& input_open, convey_clock::time_point session_start)
 {
 	convey_terminal terminal;
@@ -503,6 +577,7 @@ static convey_session_result convey_session(int sock, int signal_fd, const conve
 			std::cerr << "convey: timestamps " << (view.timestamps ? "on" : "off") << '\n';
 			break;
 		case 'e': opts.echo = !opts.echo; std::cerr << "convey: local echo " << (opts.echo ? "on" : "off") << '\n'; break;
+		case 'l': logs.toggle(); break;
 		case 'c': if (isatty(STDOUT_FILENO) && !opts.no_xterm) std::cout << "\x1b[2J\x1b[3J\x1b[H" << std::flush; break;
 		case 'm':
 			if (!serial) {
@@ -553,7 +628,7 @@ static convey_session_result convey_session(int sock, int signal_fd, const conve
 		return false;
 	};
 	auto log_bytes = [&](const char* buf, size_t bytes) {
-		if (log < 0 || convey_write(log, buf, bytes)) return true;
+		if (logs.record(buf, bytes, false)) return true;
 		if (!stop_signal) convey_error("write receive log");
 		return false;
 	};
@@ -624,6 +699,10 @@ static convey_session_result convey_session(int sock, int signal_fd, const conve
 				return convey_session_result::socket_error;
 			}
 			if (n > 0) {
+				if (!logs.record(queued.data(), static_cast<size_t>(n), true)) {
+					if (!stop_signal) convey_error("write send log");
+					return convey_session_result::local_error;
+				}
 				view.sent += static_cast<size_t>(n);
 				queued.erase(0, static_cast<size_t>(n));
 			}
@@ -759,7 +838,9 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 	app.add_option("--rts", serial.rts, "Set the serial RTS line: on, off, pulse.")->group("Serial")->type_name("STATE")
 		->transform(CLI::IsMember({"on", "off", "pulse"}, CLI::ignore_case).description(""));
 	app.add_option("--relay", relay, "Relay raw bytes between two endpoints A and B, no console.")->group("Relay")->type_name("A B")->expected(2)->allow_extra_args(false);
+	app.add_option("--log", features.log, "Log the full session into one file with direction markers.")->group("Logging")->type_name("FILE");
 	cli.add_receive_log();
+	app.add_option("--log-send", features.log_send, "Log only the sent stream to a file.")->group("Logging")->type_name("FILE");
 	cli.add_log_append();
 	app.add_flag("--no-xterm", features.no_xterm, "Disable terminal escape output and let Ctrl+C quit.")->group("General");
 	cli.add_read_only();
@@ -818,9 +899,8 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 	features.hex = display.hex;
 	features.echo = display.local_echo;
 
-	convey_fd log(opts.log_recv_path.empty() ? -1 : open(opts.log_recv_path.c_str(),
-		O_WRONLY | O_CREAT | O_CLOEXEC | (opts.log_append ? O_APPEND : O_TRUNC), 0666));
-	if (!opts.log_recv_path.empty() && log.get() < 0) return convey_error("open receive log");
+	convey_logs logs;
+	if (!logs.open_files(features, opts)) return 1;
 	auto session_start = convey_clock::now();
 	convey_display_state view;
 	view.timestamps = features.timestamp != convey_timestamp_off;
@@ -852,7 +932,7 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 			std::cerr << "convey: reconnected\n";
 		}
 		auto result = convey_session(sock.get(), signal_reader.get(), target, endpoint, opts, features,
-			log.get(), view, input_open, session_start);
+			logs, view, input_open, session_start);
 		if (stop_signal) {
 			return {128 + static_cast<int>(stop_signal), false};
 		}
