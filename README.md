@@ -17,6 +17,26 @@ Convey is distributed under the BSD 2-clause license.
 - Get onto the VC++ shell
 - nmake /nologo CXX="c:\Program Files\LLVM\bin\clang-cl.exe" LD="c:\Program Files\LLVM\bin\lld-link.exe"
 
+## Linux
+
+Run `make` in a Linux checkout, including under WSL 2, with a C++17 compiler and GNU Make. Run `make test` with Python 3. For a static build, use `make -B STATIC=1` with a toolchain that provides static libraries.
+
+```sh
+./convey --reconnect --log-recv boot.log tcp:127.0.0.1:4445
+./convey --wait --read-only --log-recv boot.log unix:/tmp/guest-console.sock
+./convey --baud 115200 /dev/ttyUSB0
+./convey --relay unix-listen:/tmp/console.sock tcp:127.0.0.1:4445
+```
+
+Use `tcp-listen:<port>` or `unix-listen:<path>` to accept a connection. On Linux, a Unix listener will not replace an existing filesystem entry. It removes its own socket on normal exit. Named pipes and the WinDbg bridge are Windows only.
+
+Run `./convey --list-serial-ports` to discover common serial device paths. Available baud rates, parity, and modem line controls depend on the device and driver. Linux does not support `dsr/dtr` hardware flow control through `termios`.
+
+Press `Ctrl+A` then `?` for session commands. The display, logging, and automation options below also apply on Linux. When `--exit-on` is set, a disconnect without a match returns nonzero unless `--reconnect` is enabled. A match returns zero and the deadline returns `2`.
+
+## FreeBSD
+
+Use `gmake` with a C++17 compiler and `gmake test` with Python 3. FreeBSD uses the same POSIX backend as Linux. The workflow does not publish FreeBSD binaries.
 
 # Usage with a physical COM port
 
