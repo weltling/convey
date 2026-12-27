@@ -126,6 +126,22 @@ static int convey_tcp_options(int fd)
 	return 0;
 }
 
+struct convey_listener {
+	convey_fd fd{-1};
+	std::string path;
+	struct stat identity{};
+
+	~convey_listener()
+	{
+		struct stat current;
+		if (!path.empty() && lstat(path.c_str(), &current) == 0
+				&& S_ISSOCK(current.st_mode) && current.st_dev == identity.st_dev && current.st_ino == identity.st_ino
+				&& unlink(path.c_str()) < 0 && errno != ENOENT) {
+			convey_error("remove Unix listener path");
+		}
+	}
+};
+
 static sockaddr_un convey_unix_address(const std::string& path)
 {
 	sockaddr_un address{};
@@ -135,6 +151,74 @@ static sockaddr_un convey_unix_address(const std::string& path)
 #endif
 	std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
 	return address;
+}
+
+static bool convey_listen(const convey_transport_spec& target, convey_listener& listener, std::string& error)
+{
+	if (target.kind == convey_tp_unix_server) {
+		auto address = convey_unix_address(target.host);
+		convey_fd sock(socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+		if (sock.get() < 0 || bind(sock.get(), reinterpret_cast<const sockaddr*>(&address), sizeof address) < 0
+				|| lstat(target.host.c_str(), &listener.identity) < 0) {
+			error = std::strerror(errno);
+			return false;
+		}
+		if (!S_ISSOCK(listener.identity.st_mode)) {
+			error = "Unix listener path was replaced during setup";
+			return false;
+		}
+		listener.path = target.host;
+		if (listen(sock.get(), 1) < 0) {
+			error = std::strerror(errno);
+			return false;
+		}
+		listener.fd.reset(sock.release());
+		return true;
+	}
+	addrinfo hints{}, *addresses = nullptr;
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	hints.ai_flags = AI_PASSIVE;
+	int rc = getaddrinfo(nullptr, target.port.c_str(), &hints, &addresses);
+	if (rc) {
+		error = EAI_SYSTEM == rc ? std::strerror(errno) : gai_strerror(rc);
+		return false;
+	}
+	std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> results(addresses, freeaddrinfo);
+	for (int family : {AF_INET6, AF_INET}) {
+		for (addrinfo* addr = results.get(); addr; addr = addr->ai_next) {
+			if (addr->ai_family != family) continue;
+			convey_fd sock(socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, addr->ai_protocol));
+			int enabled = 1, disabled = 0;
+			if (sock.get() >= 0
+					&& setsockopt(sock.get(), SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof enabled) == 0
+					&& (family != AF_INET6 || setsockopt(sock.get(), IPPROTO_IPV6, IPV6_V6ONLY, &disabled, sizeof disabled) == 0)
+					&& bind(sock.get(), addr->ai_addr, addr->ai_addrlen) == 0 && listen(sock.get(), 1) == 0) {
+				listener.fd.reset(sock.release());
+				return true;
+			}
+			error = std::strerror(errno);
+		}
+	}
+	return false;
+}
+
+static int convey_accept(const convey_transport_spec& target, convey_listener& listener,
+		int signal_fd, int ms, std::string& error)
+{
+	if (listener.fd.get() < 0 && !convey_listen(target, listener, error)) return -1;
+	pollfd fds[] = {{listener.fd.get(), POLLIN, 0}, {signal_fd, POLLIN, 0}};
+	int rc = convey_poll(fds, 2, ms);
+	if (rc <= 0 || stop_signal) {
+		error = rc < 0 ? std::strerror(errno) : "accept timed out";
+		return -1;
+	}
+	convey_fd peer(accept4(listener.fd.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
+	if (peer.get() < 0 || (target.kind == convey_tp_tcp_server && convey_tcp_options(peer.get()) < 0)) {
+		error = std::strerror(errno);
+		return -1;
+	}
+	return peer.release();
 }
 
 static int convey_try_address(const sockaddr* address, socklen_t len, int protocol, int signal_fd, int ms)
@@ -170,8 +254,12 @@ static int convey_try_address(const sockaddr* address, socklen_t len, int protoc
 	return sock.release();
 }
 
-static int convey_try_connect(const convey_transport_spec& target, int signal_fd, int ms, std::string& error)
+static int convey_try_connect(const convey_transport_spec& target, convey_listener& listener,
+		int signal_fd, int ms, std::string& error)
 {
+	if (target.kind == convey_tp_tcp_server || target.kind == convey_tp_unix_server) {
+		return convey_accept(target, listener, signal_fd, ms, error);
+	}
 	if (convey_tp_unix_client == target.kind) {
 		auto address = convey_unix_address(target.host);
 		int fd = convey_try_address(reinterpret_cast<const sockaddr*>(&address), sizeof address, 0, signal_fd, ms);
@@ -208,7 +296,7 @@ static int convey_try_connect(const convey_transport_spec& target, int signal_fd
 }
 
 static int convey_connect(const convey_transport_spec& target, const std::string& endpoint,
-		const convey_console_options& opts, bool reconnecting, int signal_fd)
+		convey_listener& listener, const convey_console_options& opts, bool reconnecting, int signal_fd)
 {
 	using clock = std::chrono::steady_clock;
 	auto start = clock::now();
@@ -222,8 +310,9 @@ static int convey_connect(const convey_transport_spec& target, const std::string
 		if (!first && bounded && left <= 0) {
 			break;
 		}
-		int ms = bounded ? static_cast<int>(std::clamp(left * 1000, 0.0, 5000.0)) : 5000;
-		int fd = convey_try_connect(target, signal_fd, ms, error);
+		bool accepts = target.kind == convey_tp_tcp_server || target.kind == convey_tp_unix_server;
+		int ms = bounded ? static_cast<int>(std::clamp(left * 1000, 0.0, 5000.0)) : accepts ? -1 : 5000;
+		int fd = convey_try_connect(target, listener, signal_fd, ms, error);
 		if (fd >= 0) {
 			return fd;
 		}
@@ -382,7 +471,7 @@ const char* convey_platform_description()
 static bool convey_parse_endpoint(const std::string& endpoint, convey_transport_spec& out)
 {
 	out = convey_parse_transport(endpoint);
-	if (!out.ok || (out.kind != convey_tp_tcp_client && out.kind != convey_tp_unix_client)) {
+	if (!out.ok || out.kind == convey_tp_pipe || out.kind == convey_tp_pipe_server) {
 		std::cerr << "convey: unsupported endpoint '" << endpoint << "'. Use TCP or a Unix socket.\n";
 		return false;
 	}
@@ -399,7 +488,9 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 	auto& app = cli.app;
 	convey_features features;
 	app.usage("Usage: convey [options] tcp:<host>:<port>\n"
-		"       convey [options] unix:<path>");
+		"       convey [options] tcp-listen:<port>\n"
+		"       convey [options] unix:<path>\n"
+		"       convey [options] unix-listen:<path>");
 	cli.add_connection_options()->check(CLI::NonNegativeNumber);
 	cli.add_receive_log();
 	cli.add_log_append();
@@ -445,6 +536,7 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 	convey_fd log(opts.log_recv_path.empty() ? -1 : open(opts.log_recv_path.c_str(),
 		O_WRONLY | O_CREAT | O_CLOEXEC | (opts.log_append ? O_APPEND : O_TRUNC), 0666));
 	if (!opts.log_recv_path.empty() && log.get() < 0) return convey_error("open receive log");
+	convey_listener listener;
 	bool input_open = true;
 	return convey_run_sessions(opts.reconnect, [&](bool reconnecting) -> convey_session_outcome {
 		if (stop_signal) {
@@ -454,7 +546,7 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 			std::cerr << "convey: reconnecting...\n";
 		}
 		if (features.verbose) std::cerr << "convey: opening '" << endpoint << "'\n";
-		convey_fd sock(convey_connect(target, endpoint, opts, reconnecting, signal_reader.get()));
+		convey_fd sock(convey_connect(target, endpoint, listener, opts, reconnecting, signal_reader.get()));
 		if (sock.get() < 0) {
 			if (stop_signal) return {128 + static_cast<int>(stop_signal), false};
 			return {1, false};

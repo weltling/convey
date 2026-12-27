@@ -61,6 +61,21 @@ def read_bytes(fd, length):
     return bytes(result)
 
 
+@contextlib.contextmanager
+def connect_unix(path):
+    with socket.socket(socket.AF_UNIX) as peer:
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            try:
+                peer.connect(str(path))
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+        yield peer
+
+
 class LinuxIntegration(unittest.TestCase):
     def test_tcp_round_trip(self):
         with tcp_listener() as listener:
@@ -161,6 +176,42 @@ class LinuxIntegration(unittest.TestCase):
                 finally:
                     os.close(master)
                     os.close(slave)
+
+    def test_unix_listener_owns_only_its_socket_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "peer.sock"
+            path.write_text("keep")
+            endpoint = f"unix-listen:{path}"
+            with convey(endpoint) as proc:
+                self.assertEqual(proc.wait(TIMEOUT), 1)
+                self.assertEqual(path.read_text(), "keep")
+            path.unlink()
+            with convey("--reconnect", endpoint) as proc:
+                for text in (b"first", b"second"):
+                    with connect_unix(path) as peer:
+                        peer.sendall(text)
+                        self.assertEqual(read_bytes(proc.stdout.fileno(), len(text)), text)
+                proc.send_signal(signal.SIGTERM)
+                self.assertEqual(proc.wait(TIMEOUT), 128 + signal.SIGTERM)
+            self.assertFalse(path.exists())
+
+    def test_tcp_listener(self):
+        with tcp_listener() as reserved:
+            port = reserved.getsockname()[1]
+        with convey(f"tcp-listen:{port}") as proc:
+            deadline = time.monotonic() + TIMEOUT
+            while True:
+                try:
+                    peer = socket.create_connection(("127.0.0.1", port), TIMEOUT)
+                    break
+                except ConnectionRefusedError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+            with peer:
+                peer.sendall(b"ping")
+                self.assertEqual(read_bytes(proc.stdout.fileno(), 4), b"ping")
+            self.assertEqual(proc.wait(TIMEOUT), 0)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
