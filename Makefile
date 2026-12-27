@@ -17,7 +17,7 @@ CXX=cl.exe
 LD=link.exe
 !endif
 
-CXXFLAGS=/nologo /utf-8 /W3 /Zc:__cplusplus /Zc:wchar_t /EHsc /Zi
+CXXFLAGS=/nologo /Isrc /utf-8 /W3 /Zc:__cplusplus /Zc:wchar_t /EHsc /Zi
 LDFLAGS=/nologo
 
 EXE_BASE_NAME=convey
@@ -38,7 +38,7 @@ SRC=main.cxx
 all: $(OBJ)
 	"$(LD)" $(LDFLAGS) $(OBJ) $(LIBS) /out:$(EXE_BASE_NAME).exe
 
-$(OBJ):
+$(OBJ): $(SRC) src\endpoint.h CLI11.hpp
 	@echo #define VERSION "$(VERSION)" > config.h
 	"$(CXX)" $(CXXFLAGS) /c $(SRC)
 
