@@ -51,8 +51,8 @@
 #include <vector>
 
 #include "cli.h"
+#include "console.h"
 #include "endpoint.h"
-
 /* }}} */
 
 /* {{{ Global decls */
@@ -110,60 +110,6 @@ struct convey_file_target {
 static std::shared_ptr<convey_file_target> file_target;
 
 #define BUF_SIZE 4096
-
-enum convey_flow_control {
-	convey_flow_control_none,
-	convey_flow_control_xonxoff,
-	convey_flow_control_rtscts,
-	convey_flow_control_dsrdtr
-};
-
-enum convey_line {
-	convey_line_keep,
-	convey_line_on,
-	convey_line_off,
-	convey_line_pulse
-};
-
-static DWORD convey_trim_crlf(const char* buf, DWORD bytes)
-{/*{{{*/
-	if (bytes >= 2 && '\n' == buf[bytes - 1] && '\r' == buf[bytes - 2]) {
-		return bytes - 1;
-	}
-	return bytes;
-}/*}}}*/
-
-/* Encode the outgoing newlines per the chosen policy. In auto mode the
- * historical behavior is kept, raw with xterm, trailing CRLF trimmed to LF
- * with --no-xterm. */
-static std::string convey_encode_eol(const char* buf, DWORD bytes, convey_eol mode, bool no_xterm)
-{/*{{{*/
-	if (convey_eol_auto == mode) {
-		DWORD n = no_xterm ? convey_trim_crlf(buf, bytes) : bytes;
-		return std::string(buf, buf + n);
-	}
-
-	std::string out;
-	out.reserve(bytes);
-	if (convey_eol_crlf == mode) {
-		for (DWORD i = 0; i < bytes; ++i) {
-			if ('\n' == buf[i] && (0 == i || '\r' != buf[i - 1])) {
-				out.push_back('\r');
-			}
-			out.push_back(buf[i]);
-		}
-	} else if (convey_eol_lf == mode) {
-		for (DWORD i = 0; i < bytes; ++i) {
-			if ('\r' == buf[i] && i + 1 < bytes && '\n' == buf[i + 1]) {
-				continue;
-			}
-			out.push_back(buf[i]);
-		}
-	} else {
-		out.assign(buf, buf + bytes);
-	}
-	return out;
-}/*}}}*/
 
 struct convey_conf : convey_console_options {
 	bool verbose;
@@ -385,20 +331,18 @@ static void convey_print_serial_ports(void)
 // Single source for the session key list, shared by --help-keys and the runtime menu.
 static void convey_key_help(std::ostream &out, const char *nl)
 {
-	out << "Session commands. The escape key is Ctrl+A by default." << nl
-		<< "Press the escape key then one of these keys." << nl
-		<< "  q   quit" << nl
-		<< "  b   send a serial BREAK" << nl
-		<< "  r   pulse the serial DTR line to reset" << nl
-		<< "  m   show the modem line status" << nl
-		<< "  h   toggle the hex view" << nl
-		<< "  t   toggle timestamps" << nl
-		<< "  e   toggle local echo" << nl
-		<< "  l   toggle logging" << nl
-		<< "  c   clear the screen" << nl
-		<< "  x   send a file" << nl
-		<< "  .   show connection status" << nl
-		<< "  ?   show this list" << nl;
+	convey_session_keys(out, nl, {
+		"  b   send a serial BREAK",
+		"  r   pulse the serial DTR line to reset",
+		"  m   show the modem line status",
+		"  h   toggle the hex view",
+		"  t   toggle timestamps",
+		"  e   toggle local echo",
+		"  l   toggle logging",
+		"  c   clear the screen",
+		"  x   send a file",
+		"  .   show connection status"
+	});
 }
 
 const char* convey_platform_description()
@@ -823,13 +767,6 @@ static void convey_log_to(HANDLE h, const char* buf, DWORD bytes)
 		DWORD written = 0;
 		WriteFile(h, buf, bytes, &written, nullptr);
 	}
-}/*}}}*/
-
-static std::string convey_log_session_record(const char* buf, DWORD bytes, bool sent)
-{/*{{{*/
-	std::string out = sent ? "> " : "< ";
-	out.append(buf, bytes);
-	return out;
 }/*}}}*/
 
 static void convey_log_recv(const char* buf, DWORD bytes)
@@ -1590,16 +1527,6 @@ static bool convey_send_console(const char* buf, DWORD bytes, HANDLE e = nullptr
 	return true;
 }/*}}}*/
 
-static std::string convey_elapsed_stamp(uint64_t ms)
-{/*{{{*/
-	uint64_t seconds = ms / 1000;
-	char stamp[32];
-	std::snprintf(stamp, sizeof stamp, "[+%02llu:%02u:%02u] ",
-		static_cast<unsigned long long>(seconds / 3600),
-		static_cast<unsigned>((seconds / 60) % 60), static_cast<unsigned>(seconds % 60));
-	return stamp;
-}/*}}}*/
-
 static bool convey_iso8601_stamp(const SYSTEMTIME& utc, const SYSTEMTIME& local, std::string& out)
 {/*{{{*/
 	FILETIME utc_file, local_file;
@@ -1619,24 +1546,10 @@ static bool convey_iso8601_stamp(const SYSTEMTIME& utc, const SYSTEMTIME& local,
 	return true;
 }/*}}}*/
 
-struct convey_stamp_state {
-	bool at_line_start = true;
-	bool after_cr = false;
-};
-
 static void convey_stamp_lines(const char* buf, DWORD bytes, convey_stamp_state& state, std::string& out,
 		convey_timestamp mode, uint64_t session_start, bool iso8601, const std::string& pattern)
 {/*{{{*/
-	for (DWORD i = 0; i < bytes; ++i) {
-		char c = buf[i];
-		// The preceding CR already ended the display line, even across reads.
-		if (state.after_cr) {
-			state.after_cr = false;
-			if ('\n' == c) {
-				continue;
-			}
-		}
-		if (state.at_line_start && convey_timestamp_off != mode) {
+	convey_stamp_display(buf, bytes, state, out, mode != convey_timestamp_off, [&](std::string& out) {
 			if (convey_timestamp_elapsed == mode) {
 				out += convey_elapsed_stamp(GetTickCount64() - session_start);
 			} else if (iso8601) {
@@ -1669,63 +1582,9 @@ static void convey_stamp_lines(const char* buf, DWORD bytes, convey_stamp_state&
 				int n = wsprintfA(stamp, "[%02u:%02u:%02u] ", st.wHour, st.wMinute, st.wSecond);
 				out.append(stamp, n);
 			}
-		}
-		out.push_back(c);
-		state.after_cr = '\r' == c && convey_timestamp_off != mode;
-		if (state.after_cr) {
-			out.push_back('\n');
-		}
-		state.at_line_start = '\n' == c || state.after_cr;
-	}
+	});
 }/*}}}*/
 
-static void convey_hexdump(const char* buf, DWORD bytes, size_t& offset, std::string& out)
-{/*{{{*/
-	DWORD i = 0;
-	while (i < bytes) {
-		DWORD row = (bytes - i < 16) ? (bytes - i) : 16;
-		char head[16];
-		int n = wsprintfA(head, "%08lx  ", (unsigned long)offset);
-		out.append(head, n);
-		for (DWORD j = 0; j < 16; ++j) {
-			if (j < row) {
-				char hb[8];
-				int m = wsprintfA(hb, "%02x ", (unsigned char)buf[i + j]);
-				out.append(hb, m);
-			} else {
-				out.append("   ", 3);
-			}
-			if (7 == j) {
-				out.push_back(' ');
-			}
-		}
-		out.append("|", 1);
-		for (DWORD j = 0; j < row; ++j) {
-			unsigned char c = (unsigned char)buf[i + j];
-			out.push_back((c >= 0x20 && c < 0x7f) ? (char)c : '.');
-		}
-		out.append("|\n", 2);
-		offset += row;
-		i += row;
-	}
-}/*}}}*/
-
-static DWORD convey_filter_escape(char* buf, DWORD bytes, bool& esc_pending, std::string& cmds, char esc)
-{/*{{{*/
-	DWORD out = 0;
-	for (DWORD i = 0; i < bytes; ++i) {
-		char c = buf[i];
-		if (esc_pending) {
-			esc_pending = false;
-			cmds.push_back(c);
-		} else if (esc == c) {
-			esc_pending = true;
-		} else {
-			buf[out++] = c;
-		}
-	}
-	return out;
-}/*}}}*/
 #undef OV_E
 /* }}} */
 
@@ -1893,14 +1752,10 @@ static void convey_exit_feed(const char* buf, DWORD bytes)
 		return;
 	}
 	static std::string accum;
-	accum.append(buf, bytes);
-	if (std::regex_search(accum, exit_re)) {
+	if (convey_match_feed(accum, exit_re, buf, bytes)) {
 		exit_matched = true;
 		std::cerr << "\r\nconvey: --exit-on matched\r\n";
 		convey_quit(0);
-	}
-	if (accum.size() > 65536) {
-		accum.erase(0, accum.size() - 4096);
 	}
 }/*}}}*/
 
@@ -1912,8 +1767,7 @@ static void convey_expect_feed(const char* buf, DWORD bytes)
 		return;
 	}
 	static std::string accum;
-	accum.append(buf, bytes);
-	if (std::regex_search(accum, expect_steps[expect_idx].re)) {
+	if (convey_match_feed(accum, expect_steps[expect_idx].re, buf, bytes)) {
 		const std::string& reply = expect_steps[expect_idx].reply;
 		if (!reply.empty() && !convey_send_console(reply.data(), static_cast<DWORD>(reply.size()), nullptr, "send an expect reply")
 				&& !conf.read_only) {
@@ -1926,9 +1780,6 @@ static void convey_expect_feed(const char* buf, DWORD bytes)
 			expect_done = true;
 			std::cerr << "\r\nconvey: expect sequence complete\r\n";
 		}
-	}
-	if (accum.size() > 65536) {
-		accum.erase(0, accum.size() - 4096);
 	}
 }/*}}}*/
 /* Turn a bare Ctrl+C/Ctrl+Break/console-close into an orderly shutdown so the
@@ -2128,7 +1979,7 @@ static convey_setup_status convey_startup(convey_cli& cli, int argc, char **argv
 					}
 
 					std::string cmds;
-					bytes = convey_filter_escape(buf, bytes, esc_pending, cmds, conf.escape);
+					bytes = static_cast<DWORD>(convey_filter_escape(buf, bytes, esc_pending, cmds, conf.escape));
 					for (size_t k = 0; k < cmds.size(); ++k) {
 						convey_do_command(cmds[k]);
 					}

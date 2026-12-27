@@ -60,6 +60,35 @@ int convey_run_sessions(bool reconnect, RunSession run)
 	}
 }
 
+inline size_t convey_filter_escape(char* buf, size_t bytes, bool& esc_pending, std::string& cmds, char esc)
+{
+	size_t out = 0;
+	for (size_t i = 0; i < bytes; ++i) {
+		char c = buf[i];
+		if (esc_pending) {
+			esc_pending = false;
+			cmds.push_back(c);
+		} else if (esc == c) {
+			esc_pending = true;
+		} else {
+			buf[out++] = c;
+		}
+	}
+	return out;
+}
+
+inline void convey_session_keys(std::ostream& out, const char* newline,
+		std::initializer_list<const char*> extra = {})
+{
+	out << "Session commands. The escape key is Ctrl+A by default." << newline
+		<< "Press the escape key then one of these keys." << newline
+		<< "  q   quit" << newline;
+	for (const char* key : extra) {
+		out << key << newline;
+	}
+	out << "  ?   show this list" << newline;
+}
+
 template <typename Count, typename Log, typename Display>
 bool convey_receive_bytes(const char* bytes, Count count, Log log, Display display)
 {
