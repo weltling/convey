@@ -483,15 +483,62 @@ static bool convey_parse_endpoint(const std::string& endpoint, convey_transport_
 	return true;
 }
 
+static int convey_relay(const std::vector<std::string>& specs, int signal_fd, bool verbose)
+{
+	convey_listener listeners[2];
+	convey_fd endpoints[] = {convey_fd(-1), convey_fd(-1)};
+	convey_console_options options;
+	for (size_t i = 0; i < 2; ++i) {
+		convey_transport_spec target{};
+		if (!convey_parse_endpoint(specs[i], target)) return 1;
+		if (verbose) std::cerr << "convey: opening relay endpoint '" << specs[i] << "'\n";
+		endpoints[i].reset(convey_connect(target, specs[i], listeners[i], options, false, signal_fd));
+		if (endpoints[i].get() < 0) return stop_signal ? 128 + stop_signal : 1;
+	}
+	std::string queued[2];
+	while (!stop_signal) {
+		pollfd fds[] = {{endpoints[0].get(), 0, 0}, {endpoints[1].get(), 0, 0}, {signal_fd, POLLIN, 0}};
+		for (size_t i = 0; i < 2; ++i) {
+			fds[i].events = static_cast<short>((queued[1 - i].empty() ? POLLIN : 0)
+				| (!queued[i].empty() ? POLLOUT : 0));
+			if (!fds[i].events) fds[i].fd = -1;
+		}
+		if (convey_poll(fds, 3, -1) < 0) return convey_error("poll relay");
+		if (stop_signal) break;
+		for (size_t i = 0; i < 2; ++i) {
+			if (queued[1 - i].empty() && (fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+				char buf[4096];
+				ssize_t n = read(endpoints[i].get(), buf, sizeof buf);
+				if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+					return convey_error("read relay endpoint");
+				}
+				if (n == 0) return 1;
+				if (n > 0) queued[1 - i].assign(buf, static_cast<size_t>(n));
+			}
+			if (!queued[i].empty() && (fds[i].revents & (POLLOUT | POLLHUP | POLLERR | POLLNVAL))) {
+				ssize_t n = write(endpoints[i].get(), queued[i].data(), queued[i].size());
+				if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+					return convey_error("write relay endpoint");
+				}
+				if (n > 0) queued[i].erase(0, static_cast<size_t>(n));
+			}
+		}
+	}
+	return stop_signal ? 128 + stop_signal : 1;
+}
+
 int convey_platform_run(convey_cli& cli, int argc, char** argv)
 {
 	auto& app = cli.app;
 	convey_features features;
+	std::vector<std::string> relay;
 	app.usage("Usage: convey [options] tcp:<host>:<port>\n"
 		"       convey [options] tcp-listen:<port>\n"
 		"       convey [options] unix:<path>\n"
-		"       convey [options] unix-listen:<path>");
+		"       convey [options] unix-listen:<path>\n"
+		"       convey --relay <endpoint A> <endpoint B>");
 	cli.add_connection_options()->check(CLI::NonNegativeNumber);
+	app.add_option("--relay", relay, "Relay raw bytes between two endpoints A and B, no console.")->group("Relay")->type_name("A B")->expected(2)->allow_extra_args(false);
 	cli.add_receive_log();
 	cli.add_log_append();
 	cli.add_read_only();
@@ -527,6 +574,7 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 	if (sigaction(SIGPIPE, &action, nullptr) < 0) {
 		return convey_error("ignore SIGPIPE");
 	}
+	if (!relay.empty()) return convey_relay(relay, signal_reader.get(), features.verbose);
 
 	const auto& endpoint = cli.target;
 	convey_transport_spec target{};

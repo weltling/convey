@@ -213,5 +213,20 @@ class LinuxIntegration(unittest.TestCase):
                 self.assertEqual(read_bytes(proc.stdout.fileno(), 4), b"ping")
             self.assertEqual(proc.wait(TIMEOUT), 0)
 
+    def test_raw_relay(self):
+        with tempfile.TemporaryDirectory() as directory, tcp_listener() as backend:
+            path = Path(directory) / "relay.sock"
+            port = backend.getsockname()[1]
+            with convey("--relay", f"unix-listen:{path}", f"tcp:127.0.0.1:{port}") as proc:
+                with connect_unix(path) as a, backend.accept()[0] as b:
+                    a.sendall(b"\0x\r\n")
+                    self.assertEqual(read_bytes(b.fileno(), 4), b"\0x\r\n")
+                    b.sendall(b"\xffy\r")
+                    self.assertEqual(read_bytes(a.fileno(), 3), b"\xffy\r")
+                    a.shutdown(socket.SHUT_WR)
+                    self.assertEqual(read_bytes(b.fileno(), 1), b"")
+                    self.assertEqual(proc.wait(TIMEOUT), 1)
+            self.assertFalse(path.exists())
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
