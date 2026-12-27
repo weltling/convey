@@ -228,5 +228,26 @@ class LinuxIntegration(unittest.TestCase):
                     self.assertEqual(proc.wait(TIMEOUT), 1)
             self.assertFalse(path.exists())
 
+    def test_serial_device(self):
+        master, slave = pty.openpty()
+        try:
+            speed = "250000" if sys.platform.startswith("linux") else "115200"
+            with convey("--baud", speed, "--flow-control", "XON/XOFF", os.ttyname(slave)) as proc:
+                deadline = time.monotonic() + TIMEOUT
+                while termios.tcgetattr(slave)[3] & termios.ICANON:
+                    self.assertLess(time.monotonic(), deadline, "Serial device was not configured")
+                    time.sleep(0.01)
+                proc.stdin.write(b"payload\r")
+                proc.stdin.flush()
+                self.assertEqual(read_bytes(master, 8), b"payload\r")
+                os.write(master, b"reply\n")
+                self.assertEqual(read_bytes(proc.stdout.fileno(), 6), b"reply\n")
+                proc.stdin.write(b"\x01q")
+                proc.stdin.flush()
+                self.assertEqual(proc.wait(TIMEOUT), 0)
+        finally:
+            os.close(master)
+            os.close(slave)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

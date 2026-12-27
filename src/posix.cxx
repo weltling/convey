@@ -26,6 +26,7 @@
 #include "cli.h"
 #include "console.h"
 #include "endpoint.h"
+#include "posix_serial.h"
 
 using convey_clock = std::chrono::steady_clock;
 class convey_fd {
@@ -108,6 +109,11 @@ public:
 		}
 	}
 };
+
+static bool convey_socket_transport(convey_transport kind)
+{
+	return kind != convey_tp_serial;
+}
 
 static int convey_tcp_options(int fd)
 {
@@ -257,6 +263,12 @@ static int convey_try_address(const sockaddr* address, socklen_t len, int protoc
 static int convey_try_connect(const convey_transport_spec& target, convey_listener& listener,
 		int signal_fd, int ms, std::string& error)
 {
+	if (target.kind == convey_tp_serial) {
+		convey_fd serial(open(target.host.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK));
+		if (serial.get() >= 0 && isatty(serial.get())) return serial.release();
+		error = std::strerror(errno);
+		return -1;
+	}
 	if (target.kind == convey_tp_tcp_server || target.kind == convey_tp_unix_server) {
 		return convey_accept(target, listener, signal_fd, ms, error);
 	}
@@ -362,17 +374,33 @@ static bool convey_write(int fd, const char* buf, size_t size)
 enum class convey_session_result { quit, disconnected, socket_error, local_error };
 
 struct convey_features {
+	convey_serial_options serial;
 	char escape = '\x01';
 	bool verbose = false;
 };
 
-static void convey_posix_key_help(std::ostream& out)
+static bool convey_serial_line(int fd, int bits, const std::string& action, int signal_fd, unsigned delay)
 {
-	convey_session_keys(out, "\n");
+	if (action.empty()) return true;
+	if (!convey_line_set(fd, bits, action == "on")) return false;
+	if (action == "pulse") {
+		pollfd wake{signal_fd, POLLIN, 0};
+		convey_poll(&wake, 1, static_cast<int>(std::min<unsigned>(delay, std::numeric_limits<int>::max())));
+		return convey_line_set(fd, bits, true);
+	}
+	return true;
 }
 
-static convey_session_result convey_session(int sock, int signal_fd,
-		const convey_console_options& options,
+static void convey_posix_key_help(std::ostream& out)
+{
+	convey_session_keys(out, "\n", {
+		"  b   send a serial BREAK", "  r   pulse the serial DTR line to reset",
+		"  m   show the modem line status"
+	});
+}
+
+static convey_session_result convey_session(int sock, int signal_fd, const convey_transport_spec& target,
+		const convey_console_options& options, convey_features& opts,
 		int log,
 		bool& input_open)
 {
@@ -384,10 +412,46 @@ static convey_session_result convey_session(int sock, int signal_fd,
 	char input[4096], received[4096];
 	bool escape = false;
 	std::string queued;
+	bool serial = !convey_socket_transport(target.kind);
 	auto command = [&](char key) {
 		switch (key) {
 		case 'q': return false;
 		case '?': convey_posix_key_help(std::cerr); break;
+		case 'm':
+			if (!serial) {
+				std::cerr << "convey: modem status is only supported on a serial port\n";
+			} else {
+				int bits;
+				if (ioctl(sock, TIOCMGET, &bits) < 0) {
+					convey_error("read modem line status");
+				} else {
+					std::cerr << "convey: modem cts " << ((bits & TIOCM_CTS) ? "on" : "off")
+						<< ", dsr " << ((bits & TIOCM_DSR) ? "on" : "off")
+						<< ", dcd " << ((bits & TIOCM_CAR) ? "on" : "off")
+						<< ", ri " << ((bits & TIOCM_RNG) ? "on" : "off") << '\n';
+				}
+			}
+			break;
+		case 'b':
+			if (!serial) {
+				std::cerr << "convey: break is only supported on a serial port\n";
+			} else if (ioctl(sock, TIOCSBRK) < 0) {
+				convey_error("send serial break");
+			} else {
+				pollfd wake{signal_fd, POLLIN, 0};
+				convey_poll(&wake, 1, static_cast<int>(std::min<unsigned>(opts.serial.break_ms, std::numeric_limits<int>::max())));
+				if (ioctl(sock, TIOCCBRK) < 0) convey_error("clear serial break");
+			}
+			break;
+		case 'r':
+			if (!serial) {
+				std::cerr << "convey: line control is only supported on a serial port\n";
+			} else if (opts.serial.flow_control == "dsr/dtr") {
+				std::cerr << "convey: DTR is controlled by hardware flow control\n";
+			} else if (!convey_serial_line(sock, TIOCM_DTR, "pulse", signal_fd, opts.serial.reset_ms)) {
+				convey_error("pulse DTR");
+			}
+			break;
 		default: std::cerr << "convey: unknown session command. Press the escape key then ? for help.\n"; break;
 		}
 		return true;
@@ -471,8 +535,12 @@ const char* convey_platform_description()
 static bool convey_parse_endpoint(const std::string& endpoint, convey_transport_spec& out)
 {
 	out = convey_parse_transport(endpoint);
+	if (out.kind == convey_tp_pipe && !endpoint.empty() && endpoint.front() == '/') {
+		out.kind = convey_tp_serial;
+		out.host = endpoint;
+	}
 	if (!out.ok || out.kind == convey_tp_pipe || out.kind == convey_tp_pipe_server) {
-		std::cerr << "convey: unsupported endpoint '" << endpoint << "'. Use TCP or a Unix socket.\n";
+		std::cerr << "convey: unsupported endpoint '" << endpoint << "'. Use a serial device path, TCP or Unix socket.\n";
 		return false;
 	}
 	if ((out.kind == convey_tp_unix_client || out.kind == convey_tp_unix_server)
@@ -481,6 +549,32 @@ static bool convey_parse_endpoint(const std::string& endpoint, convey_transport_
 		return false;
 	}
 	return true;
+}
+
+static int convey_print_ports()
+{
+	bool any = false;
+	for (const char* pattern : {"/dev/ttyS[0-9]*", "/dev/ttyUSB[0-9]*", "/dev/ttyACM[0-9]*",
+			"/dev/ttyAMA[0-9]*", "/dev/rfcomm[0-9]*", "/dev/cuaU[0-9]*", "/dev/cuau[0-9]*"}) {
+		glob_t paths{};
+		int rc = glob(pattern, GLOB_ERR, nullptr, &paths);
+		if (rc && rc != GLOB_NOMATCH) {
+			globfree(&paths);
+			std::cerr << "convey: could not list serial devices matching " << pattern << '\n';
+			return 1;
+		}
+		for (size_t i = 0; i < paths.gl_pathc; ++i) {
+			std::string path = paths.gl_pathv[i];
+			struct stat device;
+			if (path.find('.', 5) == std::string::npos && stat(path.c_str(), &device) == 0 && S_ISCHR(device.st_mode)) {
+				std::cout << path << '\n';
+				any = true;
+			}
+		}
+		globfree(&paths);
+	}
+	if (!any) std::cout << "No serial ports found.\n";
+	return 0;
 }
 
 static int convey_relay(const std::vector<std::string>& specs, int signal_fd, bool verbose)
@@ -531,13 +625,33 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 {
 	auto& app = cli.app;
 	convey_features features;
+	auto& serial = features.serial;
+	std::string device;
 	std::vector<std::string> relay;
-	app.usage("Usage: convey [options] tcp:<host>:<port>\n"
+	bool list_ports = false;
+	app.usage("Usage: convey [options] /dev/<serial device>\n"
+		"       convey [options] tcp:<host>:<port>\n"
 		"       convey [options] tcp-listen:<port>\n"
 		"       convey [options] unix:<path>\n"
 		"       convey [options] unix-listen:<path>\n"
 		"       convey --relay <endpoint A> <endpoint B>");
+	app.add_option("-d,--dev", device, "Path to the serial device.")->group("Connection")->type_name("PATH");
 	cli.add_connection_options()->check(CLI::NonNegativeNumber);
+	app.add_flag("--list-serial-ports", list_ports, "List available serial ports and exit.")->group("Connection");
+	app.add_option("-b,--baud", serial.baud, "Baud rate in bps for serial, a standard or custom rate the device supports.")->group("Serial")->capture_default_str()->type_name("RATE")->check(CLI::PositiveNumber);
+	app.add_option("--byte-size", serial.byte_size, "The number of bits in a byte.")->group("Serial")->capture_default_str()->type_name("BITS")->check(CLI::Range(5u, 8u));
+	app.add_option("--parity", serial.parity, "Parity scheme: even, mark, no, odd, space.")->group("Serial")->capture_default_str()->type_name("SCHEME")
+		->transform(CLI::IsMember({"even", "mark", "no", "odd", "space"}, CLI::ignore_case).description(""));
+	app.add_option("--stop-bits", serial.stop_bits, "Stop bits: 1, 1.5, 2.")->group("Serial")->capture_default_str()->type_name("BITS")
+		->check(CLI::IsMember({"1", "1.5", "2"}).description(""));
+	app.add_option("--break-ms", serial.break_ms, "How long the ctrl-a b serial BREAK is held, in ms.")->group("Serial")->capture_default_str()->type_name("MS");
+	app.add_option("--reset-ms", serial.reset_ms, "How long a DTR or RTS pulse deasserts the line, in ms.")->group("Serial")->capture_default_str()->type_name("MS");
+	app.add_option("--flow-control", serial.flow_control, "Flow control: none, xon/xoff, rts/cts, dsr/dtr.")->group("Serial")->capture_default_str()->type_name("MODE")
+		->transform(CLI::IsMember({"none", "xon/xoff", "rts/cts", "dsr/dtr"}, CLI::ignore_case).description(""));
+	app.add_option("--dtr", serial.dtr, "Set the serial DTR line: on, off, pulse.")->group("Serial")->type_name("STATE")
+		->transform(CLI::IsMember({"on", "off", "pulse"}, CLI::ignore_case).description(""));
+	app.add_option("--rts", serial.rts, "Set the serial RTS line: on, off, pulse.")->group("Serial")->type_name("STATE")
+		->transform(CLI::IsMember({"on", "off", "pulse"}, CLI::ignore_case).description(""));
 	app.add_option("--relay", relay, "Relay raw bytes between two endpoints A and B, no console.")->group("Relay")->type_name("A B")->expected(2)->allow_extra_args(false);
 	cli.add_receive_log();
 	cli.add_log_append();
@@ -552,6 +666,7 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 		convey_posix_key_help(std::cout);
 		return 0;
 	}
+	if (list_ports) return convey_print_ports();
 
 	const auto& opts = cli.options;
 	if (!std::isfinite(opts.pipe_poll)) {
@@ -576,10 +691,19 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 	}
 	if (!relay.empty()) return convey_relay(relay, signal_reader.get(), features.verbose);
 
-	const auto& endpoint = cli.target;
+	const auto& endpoint = device.empty() ? cli.target : device;
 	convey_transport_spec target{};
 	if (!convey_parse_endpoint(endpoint, target)) return 1;
-
+	if (target.kind == convey_tp_serial) {
+		if ((serial.stop_bits == "1.5" && serial.byte_size != 5) || (serial.stop_bits == "2" && serial.byte_size == 5)) {
+			std::cerr << "convey: serial ports use 1.5 stop bits with 5 data bits, or 2 stop bits with 6 to 8 data bits\n";
+			return 1;
+		}
+		if ((!serial.dtr.empty() && serial.flow_control == "dsr/dtr") || (!serial.rts.empty() && serial.flow_control == "rts/cts")) {
+			std::cerr << "convey: the requested line is controlled by hardware flow control\n";
+			return 1;
+		}
+	}
 
 	convey_fd log(opts.log_recv_path.empty() ? -1 : open(opts.log_recv_path.c_str(),
 		O_WRONLY | O_CREAT | O_CLOEXEC | (opts.log_append ? O_APPEND : O_TRUNC), 0666));
@@ -599,10 +723,19 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 			if (stop_signal) return {128 + static_cast<int>(stop_signal), false};
 			return {1, false};
 		}
+		if (target.kind == convey_tp_serial) {
+			if (!convey_serial_setup(sock.get(), serial)) return {convey_error("configure serial port"), false};
+			if (!convey_serial_line(sock.get(), TIOCM_DTR, serial.dtr, signal_reader.get(), serial.reset_ms)) {
+				return {convey_error("apply DTR action"), false};
+			}
+			if (!convey_serial_line(sock.get(), TIOCM_RTS, serial.rts, signal_reader.get(), serial.reset_ms)) {
+				return {convey_error("apply RTS action"), false};
+			}
+		}
 		if (reconnecting) {
 			std::cerr << "convey: reconnected\n";
 		}
-		auto result = convey_session(sock.get(), signal_reader.get(), opts,
+		auto result = convey_session(sock.get(), signal_reader.get(), target, opts, features,
 			log.get(), input_open);
 		if (stop_signal) {
 			return {128 + static_cast<int>(stop_signal), false};
