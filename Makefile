@@ -17,7 +17,7 @@ CXX=cl.exe
 LD=link.exe
 !endif
 
-CXXFLAGS=/nologo /Isrc /utf-8 /W3 /Zc:__cplusplus /Zc:wchar_t /EHsc /Zi
+CXXFLAGS=/nologo /I. /Isrc /utf-8 /W3 /Zc:__cplusplus /Zc:wchar_t /EHsc /Zi
 LDFLAGS=/nologo
 
 EXE_BASE_NAME=convey
@@ -32,15 +32,17 @@ LDFLAGS=$(LDFLAGS) /DEBUG
 
 LIBS=user32.lib ws2_32.lib advapi32.lib
 
-OBJ=main.obj
-SRC=main.cxx
+OBJ=main.obj win32.obj
 
 all: $(OBJ)
 	"$(LD)" $(LDFLAGS) $(OBJ) $(LIBS) /out:$(EXE_BASE_NAME).exe
 
-$(OBJ): $(SRC) src\endpoint.h CLI11.hpp
+main.obj: src\main.cxx
+	"$(CXX)" $(CXXFLAGS) /c src\main.cxx
+
+win32.obj: src\win32.cxx src\endpoint.h src\CLI11.hpp
 	@echo #define VERSION "$(VERSION)" > config.h
-	"$(CXX)" $(CXXFLAGS) /c $(SRC)
+	"$(CXX)" $(CXXFLAGS) /c src\win32.cxx
 
 clean:
 	del /f /q *.obj *.exe *.pdb *.ilk convey_gitver.tmp convey_gitver.mk

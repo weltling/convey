@@ -1,8 +1,8 @@
-// Unit tests for the pure logic in main.cxx.
-// Defines CONVEY_UNIT_TEST so main.cxx omits its own main(), then includes it
+// Unit tests for the pure logic in win32.cxx.
+// Defines CONVEY_UNIT_TEST so win32.cxx omits its entry point, then includes it
 // and exercises its static functions directly.
 #define CONVEY_UNIT_TEST
-#include "../main.cxx"
+#include "win32.cxx"
 #include <sstream>
 
 static int g_fail = 0;

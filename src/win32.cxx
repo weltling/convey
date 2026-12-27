@@ -2729,7 +2729,7 @@ restart:
 	return 0;
 }/*}}}*/
 
-int main(int argc, char** argv)
+int convey_platform_run(int argc, char** argv)
 {/*{{{*/
 	atexit(convey_final_cleanup);
 	int code = convey_run(argc, argv);
