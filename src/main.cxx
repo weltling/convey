@@ -1,6 +1,12 @@
-int convey_platform_run(int argc, char** argv);
+#include "cli.h"
+
+#ifndef CONVEY_VERSION
+#include "config.h"
+#define CONVEY_VERSION VERSION
+#endif
 
 int main(int argc, char** argv)
 {
-	return convey_platform_run(argc, argv);
+	convey_cli cli(convey_platform_description(), CONVEY_VERSION);
+	return convey_platform_run(cli, argc, argv);
 }

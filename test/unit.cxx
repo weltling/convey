@@ -1,8 +1,7 @@
-// Unit tests for the pure logic in win32.cxx.
-// Defines CONVEY_UNIT_TEST so win32.cxx omits its entry point, then includes it
-// and exercises its static functions directly.
+// Exercise the shared session helpers and the Win32 configuration directly.
 #define CONVEY_UNIT_TEST
 #include "win32.cxx"
+#include "config.h"
 #include <sstream>
 
 static int g_fail = 0;
@@ -20,7 +19,8 @@ static convey_setup_status run_setup(std::vector<const char*> args)
 	for (const char* a : args) {
 		argv.push_back(const_cast<char*>(a));
 	}
-	return convey_conf_setup(static_cast<int>(argv.size()), argv.data());
+	convey_cli cli(convey_platform_description(), VERSION);
+	return convey_conf_setup(cli, static_cast<int>(argv.size()), argv.data());
 }
 
 int main()

@@ -37,11 +37,11 @@ OBJ=main.obj win32.obj
 all: $(OBJ)
 	"$(LD)" $(LDFLAGS) $(OBJ) $(LIBS) /out:$(EXE_BASE_NAME).exe
 
-main.obj: src\main.cxx
+main.obj: src\main.cxx src\cli.h src\console.h src\session.h src\CLI11.hpp
+	@echo #define VERSION "$(VERSION)" > config.h
 	"$(CXX)" $(CXXFLAGS) /c src\main.cxx
 
-win32.obj: src\win32.cxx src\endpoint.h src\CLI11.hpp
-	@echo #define VERSION "$(VERSION)" > config.h
+win32.obj: src\win32.cxx src\cli.h src\console.h src\session.h src\endpoint.h src\CLI11.hpp
 	"$(CXX)" $(CXXFLAGS) /c src\win32.cxx
 
 clean:

@@ -50,10 +50,9 @@
 #include <regex>
 #include <vector>
 
-#include "CLI11.hpp"
+#include "cli.h"
 #include "endpoint.h"
 
-#include "config.h"
 /* }}} */
 
 /* {{{ Global decls */
@@ -85,7 +84,6 @@ static std::atomic<uint64_t> conn_since{0};
 static std::regex exit_re;
 static bool have_exit = false;
 static std::atomic<bool> exit_matched{false};
-struct convey_expect_step { std::regex re; std::string reply; };
 static std::vector<convey_expect_step> expect_steps;
 static size_t expect_idx = 0;
 static std::atomic<bool> expect_done{false};
@@ -119,19 +117,6 @@ enum convey_flow_control {
 	convey_flow_control_xonxoff,
 	convey_flow_control_rtscts,
 	convey_flow_control_dsrdtr
-};
-
-enum convey_eol {
-	convey_eol_auto,
-	convey_eol_raw,
-	convey_eol_lf,
-	convey_eol_crlf
-};
-
-enum convey_timestamp {
-	convey_timestamp_off,
-	convey_timestamp_local,
-	convey_timestamp_elapsed
 };
 
 enum convey_line {
@@ -181,18 +166,14 @@ static std::string convey_encode_eol(const char* buf, DWORD bytes, convey_eol mo
 	return out;
 }/*}}}*/
 
-struct convey_conf {
+struct convey_conf : convey_console_options {
 	bool verbose;
 	bool no_xterm;
-	bool read_only;
 	convey_timestamp timestamp;
 	bool timestamp_iso8601;
 	std::string timestamp_pattern;
 	bool hex;
 	convey_eol eol;
-	bool reconnect;
-	bool wait;
-	uint32_t max_retries;
 	convey_line dtr;
 	convey_line rts;
 	char escape;
@@ -203,7 +184,6 @@ struct convey_conf {
 	uint32_t exit_timeout;
 	uint32_t expect_timeout;
 	std::string pipe_path;
-	double pipe_poll;
 	uint32_t baud;
 	uint8_t parity;
 	uint8_t stop_bits;
@@ -220,18 +200,10 @@ struct convey_conf {
 	std::string relay_a;
 	std::string relay_b;
 	std::string log_path;
-	std::string log_recv_path;
 	std::string log_send_path;
-	bool log_append;
 };
 
-static convey_conf conf{0};
-
-enum convey_setup_status {
-	convey_setup_ok,
-	convey_setup_exit_ok,
-	convey_setup_exit_err
-};
+static convey_conf conf{};
 
 /* }}} */
 
@@ -383,30 +355,6 @@ static convey_line convey_line_from_string(std::string p)
 	return ((convey_line)-1);
 }
 
-// Parse an escape key spec (^X, C-X, ctrl-X) into its control byte, or -1.
-static int convey_parse_escape(std::string s)
-{
-	std::string low = s;
-	for (size_t i = 0; i < low.size(); i++) {
-		low[i] = std::tolower(low[i]);
-	}
-	char key = 0;
-	if (2 == s.size() && '^' == s[0]) {
-		key = s[1];
-	} else if (3 == s.size() && 'c' == low[0] && ('-' == low[1] || '+' == low[1])) {
-		key = s[2];
-	} else if (6 == s.size() && 0 == low.compare(0, 4, "ctrl") && ('-' == low[4] || '+' == low[4])) {
-		key = s[5];
-	} else {
-		return -1;
-	}
-	int up = std::toupper(static_cast<unsigned char>(key));
-	if (up < '@' || up > '_') {
-		return -1;
-	}
-	return up & 0x1f;
-}
-
 // List the serial ports present in HKLM\HARDWARE\DEVICEMAP\SERIALCOMM.
 static void convey_print_serial_ports(void)
 {
@@ -435,49 +383,6 @@ static void convey_print_serial_ports(void)
 	}
 }
 
-// Decode backslash escapes (\r \n \t \0 \\ \xHH) into raw bytes, false on a
-// malformed \x.
-static bool convey_unescape(const std::string& in, std::string& out)
-{
-	for (size_t i = 0; i < in.size(); ++i) {
-		if ('\\' != in[i]) {
-			out.push_back(in[i]);
-			continue;
-		}
-		if (++i >= in.size()) {
-			out.push_back('\\');
-			break;
-		}
-		switch (in[i]) {
-		case 'r': out.push_back('\r'); break;
-		case 'n': out.push_back('\n'); break;
-		case 't': out.push_back('\t'); break;
-		case '0': out.push_back('\0'); break;
-		case '\\': out.push_back('\\'); break;
-		case 'x': {
-			if (i + 2 >= in.size()) {
-				return false;
-			}
-			auto hex = [](char h) -> int {
-				if (h >= '0' && h <= '9') return h - '0';
-				if (h >= 'a' && h <= 'f') return h - 'a' + 10;
-				if (h >= 'A' && h <= 'F') return h - 'A' + 10;
-				return -1;
-			};
-			int hi = hex(in[i + 1]), lo = hex(in[i + 2]);
-			if (hi < 0 || lo < 0) {
-				return false;
-			}
-			out.push_back(static_cast<char>((hi << 4) | lo));
-			i += 2;
-			break;
-		}
-		default: out.push_back(in[i]); break;
-		}
-	}
-	return true;
-}
-
 // Single source for the session key list, shared by --help-keys and the runtime menu.
 static void convey_key_help(std::ostream &out, const char *nl)
 {
@@ -497,30 +402,14 @@ static void convey_key_help(std::ostream &out, const char *nl)
 		<< "  ?   show this list" << nl;
 }
 
-static bool convey_valid_timestamp_pattern(const std::string& pattern)
-{/*{{{*/
-	if (pattern.find_first_of("\r\n") != std::string::npos) {
-		return false;
-	}
-	// UCRT calls the invalid parameter handler for unsupported conversions.
-	for (size_t i = 0; i < pattern.size(); ++i) {
-		if ('%' != pattern[i]) {
-			continue;
-		}
-		++i;
-		if (i < pattern.size() && '#' == pattern[i]) {
-			++i;
-		}
-		if (i == pattern.size() || !std::strchr("aAbBcCdDeFgGhHIjmMprRStTuUVwWxyYzZ%X", pattern[i])) {
-			return false;
-		}
-	}
-	return true;
-}/*}}}*/
+const char* convey_platform_description()
+{
+	return "IPC through a named pipe, a serial port or a TCP endpoint.";
+}
 
-static convey_setup_status convey_conf_setup(int argc, char **argv)
+static convey_setup_status convey_conf_setup(convey_cli& cli, int argc, char **argv)
 {/*{{{*/
-	CLI::App app{"IPC through a named pipe, a serial port or a TCP endpoint.", "convey"};
+	auto& app = cli.app;
 	app.usage(
 		"Usage: convey [options] \\\\.\\pipe\\<pipe name>\n"
 		"       convey [options] \\\\.\\COM<num>\n"
@@ -529,55 +418,23 @@ static convey_setup_status convey_conf_setup(int argc, char **argv)
 		"       convey [options] unix:<path>\n"
 		"       convey [options] unix-listen:<path>\n"
 		"       convey --bridge --pipe-server \\\\.\\pipe\\<name> tcp:<host>:<port>");
-	app.get_formatter()->column_width(34);
-	app.get_formatter()->long_option_alignment_ratio(6.f / 34.f);
-	app.get_formatter()->enable_footer_formatting(false);
-
-	std::string target;
 	std::string dev;
-	std::string log_path, log_recv_path, log_send_path, pipe_server;
+	std::string log_path, log_send_path, pipe_server;
 	std::string parity = "no", stop_bits = "1", flow_control = "none";
 	std::string dtr_arg, rts_arg;
 	std::vector<std::string> relay;
 	uint32_t baud = CBR_115200, byte_size = 8;
 	uint32_t break_ms = 300;
 	uint32_t reset_ms = 120;
-	double poll = 0.0;
-	bool bridge = false, reconnect = false, no_xterm = false, read_only = false, hex = false, log_append = false, verbose = false;
-	std::string timestamps;
-	std::string timestamp_mode = "off";
-	bool wait = false;
-	bool eol_raw = false, eol_lf = false, eol_crlf = false;
+	bool bridge = false, no_xterm = false, verbose = false;
 	bool list_ports = false;
-	bool help_keys = false;
-	uint32_t max_retries = 0;
-	std::string escape_arg;
-	std::string send_file;
-	uint32_t send_delay = 0;
-	std::string send_init_arg;
-	bool local_echo = false;
-	std::string exit_arg;
-	uint32_t exit_timeout = 0;
-	std::vector<std::string> expect_pats, expect_replies;
-	uint32_t expect_timeout = 0;
-
-	// Endpoint given as the first positional argument. --dev is an alias.
-	app.add_option("target", target, "")->group("");
+	convey_automation_cli automation;
+	convey_display_cli display;
 
 	app.add_option("-d,--dev", dev, "Path to the named pipe or COM device.")->group("Connection")->type_name("PATH");
-	app.add_option("-p,--poll", poll, "Poll pipe for N seconds on startup.")->group("Connection")->capture_default_str()->type_name("SECONDS");
-	app.add_flag("--reconnect", reconnect, "Try to reconnect after connection loss.")->group("Connection");
-	app.add_flag("--wait", wait, "Wait for the endpoint to appear at startup, retrying forever.")->group("Connection");
-	app.add_option("--max-retries", max_retries, "Give up reconnecting after N attempts, 0 means unlimited.")->group("Connection")->capture_default_str()->type_name("N");
+	cli.add_connection_options();
 	app.add_flag("--list-serial-ports", list_ports, "List available serial ports and exit.")->group("Connection");
-	app.add_option("--send-file", send_file, "Stream a file to the target after connecting.")->group("Connection")->type_name("FILE");
-	app.add_option("--send-delay", send_delay, "Delay in ms between sent lines when sending a file.")->group("Connection")->capture_default_str()->type_name("MS");
-	app.add_option("--send-init", send_init_arg, "Send this string after each connect, with \\r \\n and \\xHH escapes.")->group("Connection")->type_name("STR");
-	app.add_option("--exit-on", exit_arg, "Exit once this regex appears in the received stream.")->group("Connection")->type_name("REGEX");
-	app.add_option("--exit-timeout", exit_timeout, "Exit with an error if --exit-on is not seen in N seconds, 0 waits forever.")->group("Connection")->capture_default_str()->type_name("SEC");
-	app.add_option("--expect", expect_pats, "Wait for this regex, then send the matching --reply, repeatable.")->group("Connection")->type_name("REGEX")->allow_extra_args(false);
-	app.add_option("--reply", expect_replies, "Reply to send when the matching --expect is seen, escapes allowed.")->group("Connection")->type_name("STR")->allow_extra_args(false);
-	app.add_option("--expect-timeout", expect_timeout, "Fail if the --expect sequence is not completed in N seconds.")->group("Connection")->capture_default_str()->type_name("SEC");
+	automation.add_options(app);
 
 	app.add_option("-b,--baud", baud, "Baud rate in bps for serial, a standard or custom rate the device supports.")->group("Serial")->capture_default_str()->type_name("RATE");
 	app.add_option("--byte-size", byte_size, "The number of bits in a byte.")->group("Serial")->capture_default_str()->type_name("BITS");
@@ -594,50 +451,26 @@ static convey_setup_status convey_conf_setup(int argc, char **argv)
 	app.add_option("--relay", relay, "Relay raw bytes between two endpoints A and B, no console.")->group("Bridge")->type_name("A B")->expected(2)->allow_extra_args(false);
 
 	app.add_option("--log", log_path, "Log the full session to a file, each block marked > for sent or < for received.")->group("Logging")->type_name("FILE");
-	app.add_option("--log-recv", log_recv_path, "Log only the received stream to a file.")->group("Logging")->type_name("FILE");
+	cli.add_receive_log();
 	app.add_option("--log-send", log_send_path, "Log only the sent stream to a file.")->group("Logging")->type_name("FILE");
-	app.add_flag("--log-append", log_append, "Append to the log files instead of overwriting them.")->group("Logging");
+	cli.add_log_append();
 
 	app.add_flag("--no-xterm", no_xterm, "Disable xterm support.")->group("General");
-	app.add_flag("--read-only", read_only, "Monitor only and do not send anything to the endpoint.")->group("General");
-	app.add_flag("--timestamps", timestamps, "Show local timestamps. Use iso8601 or a strftime pattern.")
-		->group("General")->option_text("[=FORMAT]");
-	auto* timestamp_mode_option = app.add_option("--timestamp-mode", timestamp_mode, "Timestamp mode: off, local, elapsed.")
-		->group("General")->option_text("MODE [" + timestamp_mode + "]")
-		->check(CLI::IsMember({"off", "local", "elapsed"}));
-	app.add_flag("--hex", hex, "Show the received stream as a hex dump instead of text.")->group("General");
-	app.add_flag("--local-echo", local_echo, "Echo typed input locally for targets that do not echo.")->group("General");
-	app.add_option("--escape", escape_arg, "Escape key for the ctrl-a commands, for example ^A or ctrl-].")->group("General")->type_name("KEY");
-	app.add_flag("--raw", eol_raw, "Send input with no newline translation. Excludes --lf, --crlf.")->group("General");
-	app.add_flag("--lf", eol_lf, "Translate sent CRLF newlines to LF. Excludes --raw, --crlf.")->group("General");
-	app.add_flag("--crlf", eol_crlf, "Translate sent LF newlines to CRLF. Excludes --raw, --lf.")->group("General");
-	app.set_help_flag("-h,--help", "Display this help message and exit.")->group("General");
-	app.add_flag("--help-keys", help_keys, "List the runtime session key commands and exit.")->group("General");
-	app.set_version_flag("-V,--version", std::string(VERSION), "Output version information and exit.")->group("General");
+	cli.add_read_only();
+	display.add_options(app);
+	cli.add_help_options();
 	app.add_flag("-v,--verbose", verbose, "Print some additional messages.")->group("General");
 
 	app.footer(
 		"Session commands are available at runtime. Press Ctrl+A then ? for the list,\n"
 		"or run convey --help-keys.");
 
-	try {
-		app.parse(argc, argv);
-	}
-	catch (const CLI::CallForHelp&) {
-		std::cout << app.help();
-		return convey_setup_exit_ok;
-	}
-	catch (const CLI::CallForVersion&) {
-		std::cout << VERSION << std::endl;
-		return convey_setup_exit_ok;
-	}
-	catch (const CLI::ParseError& e) {
-		std::cerr << "convey: " << e.what() << std::endl;
-		std::cerr << "Try 'convey --help' for more information." << std::endl;
-		return convey_setup_exit_err;
+	auto setup = cli.parse(argc, argv);
+	if (convey_setup_ok != setup) {
+		return setup;
 	}
 
-	if (help_keys) {
+	if (cli.help_keys) {
 		convey_key_help(std::cout, "\n");
 		return convey_setup_exit_ok;
 	}
@@ -666,8 +499,8 @@ static convey_setup_status convey_conf_setup(int argc, char **argv)
 
 	if (!dev.empty()) {
 		conf.pipe_path = dev;
-	} else if (!target.empty()) {
-		conf.pipe_path = target;
+	} else if (!cli.target.empty()) {
+		conf.pipe_path = cli.target;
 	} else {
 		std::cerr << argv[0] << ": empty pipe path" << std::endl;
 		std::cerr << "Try 'convey --help' for more information." << std::endl;
@@ -691,96 +524,25 @@ static convey_setup_status convey_conf_setup(int argc, char **argv)
 	conf.tcp_host = ts.host;
 	conf.tcp_port = ts.port;
 
-	conf.pipe_poll = poll;
+	static_cast<convey_console_options&>(conf) = cli.options;
 	conf.no_xterm = no_xterm;
-	conf.read_only = read_only;
-	bool show_timestamps = !timestamps.empty();
-	conf.timestamp_iso8601 = "iso8601" == timestamps;
-	conf.timestamp_pattern.clear();
-	if (show_timestamps && !conf.timestamp_iso8601 && "time" != timestamps) {
-		// Preserve the boolean values accepted by the old flag.
-		if (!CLI::detail::lexical_cast(timestamps, show_timestamps)) {
-			show_timestamps = true;
-			if (!convey_valid_timestamp_pattern(timestamps)) {
-				std::cerr << "convey: invalid --timestamps format. Use iso8601 or a single line strftime pattern." << std::endl;
-				return convey_setup_exit_err;
-			}
-			conf.timestamp_pattern = "[" + timestamps + "] ";
-		}
+	if (!display.decode(conf.timestamp, conf.timestamp_iso8601, conf.timestamp_pattern, conf.eol, conf.escape)
+			|| !automation.decode(conf.send_init, exit_re, expect_steps)) {
+		return convey_setup_exit_err;
 	}
-	if (show_timestamps && !timestamp_mode_option->count()) {
-		timestamp_mode = "local";
-	}
-	conf.timestamp = "elapsed" == timestamp_mode ? convey_timestamp_elapsed
-		: "local" == timestamp_mode ? convey_timestamp_local : convey_timestamp_off;
 	timestamps_on = convey_timestamp_off != conf.timestamp;
-	conf.hex = hex;
-	hex_on = hex;
-	if ((eol_raw ? 1 : 0) + (eol_lf ? 1 : 0) + (eol_crlf ? 1 : 0) > 1) {
-		std::cerr << "convey: --raw, --lf and --crlf are mutually exclusive" << std::endl;
-		return convey_setup_exit_err;
-	}
-	conf.eol = eol_crlf ? convey_eol_crlf : eol_lf ? convey_eol_lf : eol_raw ? convey_eol_raw : convey_eol_auto;
-	conf.reconnect = reconnect;
-	conf.wait = wait;
-	conf.max_retries = max_retries;
-
-	conf.escape = 0x01;
-	if (!escape_arg.empty()) {
-		int e = convey_parse_escape(escape_arg);
-		if (e < 0) {
-			std::cerr << "convey: unsupported escape key '" << escape_arg << "'" << std::endl;
-			return convey_setup_exit_err;
-		}
-		conf.escape = static_cast<char>(e);
-	}
-
-	conf.send_file = send_file;
-	conf.send_delay = send_delay;
-	conf.local_echo = local_echo;
-	echo_on = local_echo;
-
-	conf.send_init.clear();
-	if (!send_init_arg.empty() && !convey_unescape(send_init_arg, conf.send_init)) {
-		std::cerr << "convey: invalid --send-init escape in '" << send_init_arg << "'" << std::endl;
-		return convey_setup_exit_err;
-	}
-
-	have_exit = false;
+	conf.hex = display.hex;
+	hex_on = display.hex;
+	conf.send_file = automation.send_file;
+	conf.send_delay = automation.send_delay;
+	conf.local_echo = display.local_echo;
+	echo_on = display.local_echo;
+	have_exit = !automation.pattern.empty();
 	exit_matched = false;
-	if (!exit_arg.empty()) {
-		try {
-			exit_re.assign(exit_arg, std::regex::ECMAScript);
-			have_exit = true;
-		} catch (const std::regex_error&) {
-			std::cerr << "convey: invalid --exit-on regex '" << exit_arg << "'" << std::endl;
-			return convey_setup_exit_err;
-		}
-	}
-	conf.exit_timeout = exit_timeout;
-
-	expect_steps.clear();
+	conf.exit_timeout = automation.exit_timeout;
 	expect_idx = 0;
 	expect_done = false;
-	if (expect_pats.size() != expect_replies.size()) {
-		std::cerr << "convey: each --expect needs a matching --reply" << std::endl;
-		return convey_setup_exit_err;
-	}
-	for (size_t i = 0; i < expect_pats.size(); ++i) {
-		convey_expect_step step;
-		try {
-			step.re.assign(expect_pats[i], std::regex::ECMAScript);
-		} catch (const std::regex_error&) {
-			std::cerr << "convey: invalid --expect regex '" << expect_pats[i] << "'" << std::endl;
-			return convey_setup_exit_err;
-		}
-		if (!convey_unescape(expect_replies[i], step.reply)) {
-			std::cerr << "convey: invalid --reply escape in '" << expect_replies[i] << "'" << std::endl;
-			return convey_setup_exit_err;
-		}
-		expect_steps.push_back(std::move(step));
-	}
-	conf.expect_timeout = expect_timeout;
+	conf.expect_timeout = automation.expect_timeout;
 
 	if (!convey_baud_is_valid(baud)) {
 		std::cerr << "convey: unsupported baud rate '" << baud << "'" << std::endl;
@@ -830,7 +592,7 @@ static convey_setup_status convey_conf_setup(int argc, char **argv)
 		}
 	}
 
-	if (reconnect) {
+	if (conf.reconnect) {
 		restart_on_exit = true;
 	}
 
@@ -845,9 +607,7 @@ static convey_setup_status convey_conf_setup(int argc, char **argv)
 	}
 
 	conf.log_path = log_path;
-	conf.log_recv_path = log_recv_path;
 	conf.log_send_path = log_send_path;
-	conf.log_append = log_append;
 
 	// The log options write to independent files and may be combined,
 	// but two of them must not name the same file. The handles do not
@@ -2349,7 +2109,7 @@ static void convey_do_command(char cmd)
 	}
 }/*}}}*/
 
-static convey_setup_status convey_startup(int argc, char **argv)
+static convey_setup_status convey_startup(convey_cli& cli, int argc, char **argv)
 {/*{{{*/
 	_setmode(_fileno(stdin), _O_BINARY);
 	_setmode(_fileno(stdout), _O_BINARY);
@@ -2357,7 +2117,7 @@ static convey_setup_status convey_startup(int argc, char **argv)
 
 	SetConsoleCtrlHandler(convey_ctrl_handler, TRUE);
 
-	convey_setup_status rc = convey_conf_setup(argc, argv);
+	convey_setup_status rc = convey_conf_setup(cli, argc, argv);
 	if (convey_setup_ok != rc) {
 		return rc;
 	}
@@ -2501,10 +2261,10 @@ static int convey_run_relay(void)
 	return is_error ? 1 : 0;
 }/*}}}*/
 
-static int convey_run(int argc, char** argv)
+static int convey_run(convey_cli& cli, int argc, char** argv)
 {/*{{{*/
 	const uint64_t session_start = GetTickCount64();
-	switch (convey_startup(argc, argv)) {
+	switch (convey_startup(cli, argc, argv)) {
 		case convey_setup_ok:
 			break;
 		case convey_setup_exit_err:
@@ -2729,10 +2489,10 @@ restart:
 	return 0;
 }/*}}}*/
 
-int convey_platform_run(int argc, char** argv)
+int convey_platform_run(convey_cli& cli, int argc, char** argv)
 {/*{{{*/
 	atexit(convey_final_cleanup);
-	int code = convey_run(argc, argv);
+	int code = convey_run(cli, argc, argv);
 	// A quit from another thread owns teardown and its exit code.
 	AcquireSRWLockExclusive(&shutdown_lock);
 	return code;
