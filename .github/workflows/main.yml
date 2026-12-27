@@ -44,3 +44,9 @@ jobs:
             convey.pdb
             LICENSE
             README.md 
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test Linux
+        run: make test
