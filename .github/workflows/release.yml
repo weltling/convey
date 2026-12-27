@@ -36,4 +36,35 @@ jobs:
         run: gh release upload "${{ env.RELEASE_TAG }}" "${{ env.RELEASE_ASSET_NAME }}" --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  publish-linux:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - name: Build and test static Linux executable
+        run: |
+          case "$RELEASE_TAG" in
+            ''|*[!a-zA-Z0-9._-]*) echo 'Unsupported release tag' >&2; exit 1 ;;
+          esac
+          docker run --rm -e RELEASE_TAG -v "$PWD:/src" -w /src alpine:3.22 sh -euxc '
+            apk add --no-cache g++ make python3 linux-headers binutils
+            make STATIC=1 VERSION="$RELEASE_TAG" test
+            readelf -l -d convey > /tmp/convey-elf
+            if grep -Eq "INTERP|NEEDED" /tmp/convey-elf; then
+              echo "Convey is not fully static" >&2
+              exit 1
+            fi
+          '
+      - name: Package and upload Linux release build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          asset="convey-${RELEASE_TAG}-linux-amd64.tar.gz"
+          tar -czf "$asset" convey LICENSE licenses README.md
+          gh release upload --clobber -- "$RELEASE_TAG" "$asset"
 
