@@ -249,5 +249,23 @@ class LinuxIntegration(unittest.TestCase):
             os.close(master)
             os.close(slave)
 
+    def test_timestamps_hex_and_custom_escape(self):
+        with tcp_listener() as listener:
+            port = listener.getsockname()[1]
+            with convey("--timestamps=iso8601", "--escape", "^]", f"tcp:127.0.0.1:{port}") as proc:
+                with listener.accept()[0] as peer:
+                    peer.sendall(b"hello\r")
+                    line = read_bytes(proc.stdout.fileno(), len(b"[2026-01-01T00:00:00+00:00] hello\r\n"))
+                    self.assertRegex(line, rb"^\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d\] hello\r\n$")
+                    proc.stdin.write(b"\x1dt\x1dh")
+                    proc.stdin.flush()
+                    status = b"convey: timestamps off\nconvey: hex on\n"
+                    self.assertEqual(read_bytes(proc.stderr.fileno(), len(status)), status)
+                    peer.sendall(b"\nZ")
+                    self.assertRegex(read_bytes(proc.stdout.fileno(), 64), rb"00000000  0a 5a +\|\.Z\|\n")
+                    proc.stdin.write(b"\x1dq")
+                    proc.stdin.flush()
+                    self.assertEqual(proc.wait(TIMEOUT), 0)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -87,7 +87,7 @@ class convey_terminal {
 	bool active = false;
 
 public:
-	bool setup()
+	bool setup(bool no_xterm)
 	{
 		if (!isatty(STDIN_FILENO)) {
 			return true;
@@ -98,6 +98,7 @@ public:
 		termios mode = original;
 		cfmakeraw(&mode);
 		mode.c_oflag = original.c_oflag;
+		if (no_xterm) mode.c_lflag |= original.c_lflag & ISIG;
 		active = 0 == tcsetattr(STDIN_FILENO, TCSANOW, &mode);
 		return active;
 	}
@@ -375,9 +376,73 @@ enum class convey_session_result { quit, disconnected, socket_error, local_error
 
 struct convey_features {
 	convey_serial_options serial;
+	std::string timestamp_pattern;
 	char escape = '\x01';
+	convey_eol eol = convey_eol_auto;
+	convey_timestamp timestamp = convey_timestamp_off;
 	bool verbose = false;
+	bool iso8601 = false, hex = false, echo = false, no_xterm = false;
 };
+
+static void convey_append_stamp(std::string& out, const convey_features& opts, convey_clock::time_point start)
+{
+	if (opts.timestamp == convey_timestamp_elapsed) {
+		auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(convey_clock::now() - start).count();
+		out += convey_elapsed_stamp(static_cast<uint64_t>(ms));
+		return;
+	}
+	std::time_t now = std::time(nullptr);
+	std::tm local;
+	char stamp[4096];
+	if (localtime_r(&now, &local)) {
+		if (opts.iso8601) {
+			long minutes = std::abs(local.tm_gmtoff) / 60;
+			size_t n = std::strftime(stamp, sizeof stamp, "[%Y-%m-%dT%H:%M:%S", &local);
+			if (n) {
+				std::snprintf(stamp + n, sizeof stamp - n, "%c%02ld:%02ld] ",
+					local.tm_gmtoff < 0 ? '-' : '+', minutes / 60, minutes % 60);
+				out += stamp;
+				return;
+			}
+		} else {
+			const char* pattern = opts.timestamp_pattern.empty() ? "[%H:%M:%S] " : opts.timestamp_pattern.c_str();
+			if (std::strftime(stamp, sizeof stamp, pattern, &local)) {
+				out += stamp;
+				return;
+			}
+		}
+	}
+	std::cerr << "convey: could not format timestamp\n";
+	out += "[timestamp unavailable] ";
+}
+
+struct convey_display_state {
+	bool timestamps = false;
+	size_t hex_offset = 0;
+	convey_stamp_state stamp;
+	uint64_t received = 0, sent = 0;
+};
+
+static bool convey_display(const char* data, size_t bytes, const convey_features& opts,
+		convey_display_state& view, convey_clock::time_point start)
+{
+	std::string hex, stamped;
+	if (opts.hex) {
+		convey_hexdump(data, bytes, view.hex_offset, hex);
+		data = hex.data();
+		bytes = hex.size();
+	}
+	if (view.timestamps || view.stamp.after_cr) {
+		convey_stamp_display(data, bytes, view.stamp, stamped, view.timestamps, [&](std::string& out) {
+			convey_append_stamp(out, opts, start);
+		});
+		data = stamped.data();
+		bytes = stamped.size();
+	} else if (bytes) {
+		view.stamp.at_line_start = data[bytes - 1] == '\n';
+	}
+	return convey_write(STDOUT_FILENO, data, bytes);
+}
 
 static bool convey_serial_line(int fd, int bits, const std::string& action, int signal_fd, unsigned delay)
 {
@@ -395,28 +460,50 @@ static void convey_posix_key_help(std::ostream& out)
 {
 	convey_session_keys(out, "\n", {
 		"  b   send a serial BREAK", "  r   pulse the serial DTR line to reset",
-		"  m   show the modem line status"
+		"  m   show the modem line status", "  h   toggle the hex view",
+		"  t   toggle timestamps", "  e   toggle local echo",
+		"  c   clear the screen", "  .   show connection status"
 	});
 }
 
 static convey_session_result convey_session(int sock, int signal_fd, const convey_transport_spec& target,
-		const convey_console_options& options, convey_features& opts,
+		const std::string& endpoint, const convey_console_options& options, convey_features& opts,
 		int log,
-		bool& input_open)
+		convey_display_state& view, bool& input_open, convey_clock::time_point session_start)
 {
 	convey_terminal terminal;
-	if (!terminal.setup()) {
+	if (!terminal.setup(opts.no_xterm)) {
 		convey_error("set terminal mode");
 		return convey_session_result::local_error;
+	}
+	if (isatty(STDIN_FILENO)) {
+		std::cerr << "convey: press Ctrl+" << static_cast<char>(opts.escape | 0x40) << " then ? for the list of commands\n";
 	}
 	char input[4096], received[4096];
 	bool escape = false;
 	std::string queued;
 	bool serial = !convey_socket_transport(target.kind);
+	auto connected = convey_clock::now();
+	auto status = [&]() {
+		bool tcp = target.kind == convey_tp_tcp_client || target.kind == convey_tp_tcp_server;
+		const char* kind = serial ? "serial" : tcp ? "tcp" : "unix";
+		std::cerr << "convey: " << kind << ' ' << endpoint << ", connected, hex " << (opts.hex ? "on" : "off")
+			<< ", read only " << (options.read_only ? "on" : "off")
+			<< ", rx " << view.received << ", tx " << view.sent << ", up "
+			<< std::chrono::duration_cast<std::chrono::seconds>(convey_clock::now() - connected).count() << "s\n";
+	};
 	auto command = [&](char key) {
 		switch (key) {
 		case 'q': return false;
 		case '?': convey_posix_key_help(std::cerr); break;
+		case '.': status(); break;
+		case 'h': opts.hex = !opts.hex; std::cerr << "convey: hex " << (opts.hex ? "on" : "off") << '\n'; break;
+		case 't':
+			view.timestamps = !view.timestamps;
+			std::cerr << "convey: timestamps " << (view.timestamps ? "on" : "off") << '\n';
+			break;
+		case 'e': opts.echo = !opts.echo; std::cerr << "convey: local echo " << (opts.echo ? "on" : "off") << '\n'; break;
+		case 'c': if (isatty(STDOUT_FILENO) && !opts.no_xterm) std::cout << "\x1b[2J\x1b[3J\x1b[H" << std::flush; break;
 		case 'm':
 			if (!serial) {
 				std::cerr << "convey: modem status is only supported on a serial port\n";
@@ -456,13 +543,23 @@ static convey_session_result convey_session(int sock, int signal_fd, const conve
 		}
 		return true;
 	};
+	auto write_received = [](int fd, const char* buf, size_t bytes, const char* action) {
+		if (convey_write(fd, buf, bytes)) {
+			return true;
+		}
+		if (!stop_signal) {
+			convey_error(action);
+		}
+		return false;
+	};
 	auto log_bytes = [&](const char* buf, size_t bytes) {
 		if (log < 0 || convey_write(log, buf, bytes)) return true;
 		if (!stop_signal) convey_error("write receive log");
 		return false;
 	};
-	auto display = [](const char* buf, size_t bytes) {
-		if (convey_write(STDOUT_FILENO, buf, bytes)) return true;
+	auto display = [&](const char* buf, size_t bytes) {
+		view.received += bytes;
+		if (convey_display(buf, bytes, opts, view, session_start)) return true;
 		if (!stop_signal) convey_error("write stdout");
 		return false;
 	};
@@ -504,12 +601,19 @@ static convey_session_result convey_session(int sock, int signal_fd, const conve
 			}
 			if (n > 0) {
 				std::string commands;
-				size_t len = convey_filter_escape(input, static_cast<size_t>(n), escape, commands, '\x01');
+				size_t len = convey_filter_escape(input, static_cast<size_t>(n), escape, commands, opts.escape);
 				for (char c : commands) {
 					if (!command(c)) return convey_session_result::quit;
 				}
 				if (!options.read_only) {
-					queued.append(input, len);
+					if (opts.echo) {
+						std::string echo;
+						for (size_t i = 0; i < len; ++i) echo += input[i] == '\r' ? "\r\n" : std::string(1, input[i]);
+						if (!write_received(STDOUT_FILENO, echo.data(), echo.size(), "write local echo")) {
+							return convey_session_result::local_error;
+						}
+					}
+					queued += convey_encode_eol(input, len, opts.eol, opts.no_xterm);
 				}
 			}
 		}
@@ -520,6 +624,7 @@ static convey_session_result convey_session(int sock, int signal_fd, const conve
 				return convey_session_result::socket_error;
 			}
 			if (n > 0) {
+				view.sent += static_cast<size_t>(n);
 				queued.erase(0, static_cast<size_t>(n));
 			}
 		}
@@ -629,6 +734,7 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 	std::string device;
 	std::vector<std::string> relay;
 	bool list_ports = false;
+	convey_display_cli display;
 	app.usage("Usage: convey [options] /dev/<serial device>\n"
 		"       convey [options] tcp:<host>:<port>\n"
 		"       convey [options] tcp-listen:<port>\n"
@@ -655,7 +761,9 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 	app.add_option("--relay", relay, "Relay raw bytes between two endpoints A and B, no console.")->group("Relay")->type_name("A B")->expected(2)->allow_extra_args(false);
 	cli.add_receive_log();
 	cli.add_log_append();
+	app.add_flag("--no-xterm", features.no_xterm, "Disable terminal escape output and let Ctrl+C quit.")->group("General");
 	cli.add_read_only();
+	display.add_options(app);
 	cli.add_help_options();
 	app.add_flag("-v,--verbose", features.verbose, "Print some additional messages.")->group("General");
 	auto setup = cli.parse(argc, argv);
@@ -704,10 +812,18 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 			return 1;
 		}
 	}
+	if (!display.decode(features.timestamp, features.iso8601, features.timestamp_pattern, features.eol, features.escape)) {
+		return 1;
+	}
+	features.hex = display.hex;
+	features.echo = display.local_echo;
 
 	convey_fd log(opts.log_recv_path.empty() ? -1 : open(opts.log_recv_path.c_str(),
 		O_WRONLY | O_CREAT | O_CLOEXEC | (opts.log_append ? O_APPEND : O_TRUNC), 0666));
 	if (!opts.log_recv_path.empty() && log.get() < 0) return convey_error("open receive log");
+	auto session_start = convey_clock::now();
+	convey_display_state view;
+	view.timestamps = features.timestamp != convey_timestamp_off;
 	convey_listener listener;
 	bool input_open = true;
 	return convey_run_sessions(opts.reconnect, [&](bool reconnecting) -> convey_session_outcome {
@@ -735,8 +851,8 @@ int convey_platform_run(convey_cli& cli, int argc, char** argv)
 		if (reconnecting) {
 			std::cerr << "convey: reconnected\n";
 		}
-		auto result = convey_session(sock.get(), signal_reader.get(), target, opts, features,
-			log.get(), input_open);
+		auto result = convey_session(sock.get(), signal_reader.get(), target, endpoint, opts, features,
+			log.get(), view, input_open, session_start);
 		if (stop_signal) {
 			return {128 + static_cast<int>(stop_signal), false};
 		}
