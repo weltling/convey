@@ -88,7 +88,6 @@ static std::vector<convey_expect_step> expect_steps;
 static size_t expect_idx = 0;
 static std::atomic<bool> expect_done{false};
 static bool restart_on_exit = false;
-static bool is_reconnect = false;
 static SRWLOCK shutdown_lock = SRWLOCK_INIT;
 static SOCKET listen_sock{INVALID_SOCKET};
 static HANDLE stdin_thread{INVALID_HANDLE_VALUE};
@@ -1178,13 +1177,6 @@ static void convey_close_endpoint(convey_endpoint& ep)
 	}
 }/*}}}*/
 
-// Next backoff delay in ms, double the step, clamped to the cap.
-static size_t convey_backoff_next(size_t step, size_t cap)
-{/*{{{*/
-	size_t n = step * 2;
-	return n > cap ? cap : n;
-}/*}}}*/
-
 static bool convey_set_line(HANDLE h, bool dtr, bool on)
 {/*{{{*/
 	if (EscapeCommFunction(h, dtr ? (on ? SETDTR : CLRDTR) : (on ? SETRTS : CLRRTS))) {
@@ -1236,13 +1228,12 @@ static bool convey_prepare_file_target(void)
 	return ready;
 }/*}}}*/
 
-static convey_setup_status convey_connect(int argc, char **argv)
+static convey_setup_status convey_connect(bool reconnecting)
 {/*{{{*/
 	DWORD rc;
 
 	if (convey_transport_is_socket()) {
 		if (!convey_wsa_init()) {
-			restart_on_exit = false;
 			return convey_setup_exit_err;
 		}
 	}
@@ -1250,10 +1241,8 @@ static convey_setup_status convey_connect(int argc, char **argv)
 	if (conf.verbose) {
 		std::cout << "Polling the pipe '" << conf.pipe_path << "' for " << conf.pipe_poll << " seconds" << std::endl;
 	}
-	size_t elapsed = 0,
-		   step = 300 /* milliseconds*/,
-		   step_cap = 5000,
-		   attempts = 0;
+	size_t elapsed = 0;
+	convey_connection_retry retry(conf, reconnecting && conf.reconnect);
 	bool conn_error, announced = false;
 	do {
 		if (convey_tp_tcp_client == conf.transport) {
@@ -1281,37 +1270,26 @@ static convey_setup_status convey_connect(int argc, char **argv)
 			break;
 		}
 
-		/* On a reconnect after a drop keep retrying with exponential backoff,
-		 * bounded by --max-retries. The initial connect stays within the
-		 * --poll window, or forever when --wait is set. */
-		bool retry;
-		if (is_reconnect && conf.reconnect) {
-			++attempts;
-			retry = 0 == conf.max_retries || attempts < conf.max_retries;
-		} else {
-			retry = conf.wait || elapsed/1000 < conf.pipe_poll;
-		}
-		if (!retry) {
+		if (!retry.retry_after_failure(static_cast<double>(elapsed / 1000))) {
 			break;
 		}
-		if (!announced && (is_reconnect || conf.wait)) {
-			if (is_reconnect) {
+		if (!announced && (reconnecting || conf.wait)) {
+			if (reconnecting) {
 				std::cerr << "convey: reconnecting...\r\n";
 			} else {
 				std::cerr << "convey: waiting for '" << conf.pipe_path << "'\r\n";
 			}
 			announced = true;
 		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(step));
-		elapsed += step;
-		step = convey_backoff_next(step, step_cap);
+		std::this_thread::sleep_for(std::chrono::milliseconds(retry.delay()));
+		elapsed += retry.delay();
+		retry.advance();
 	} while (true);
 	if (conn_error) {
 		convey_error(rc);
-		restart_on_exit = false;
 		return convey_setup_exit_err;
 	}
-	if (is_reconnect) {
+	if (reconnecting) {
 		std::cerr << "convey: reconnected\r\n";
 	} else if (conf.wait && announced) {
 		std::cerr << "convey: connected\r\n";
@@ -2261,53 +2239,63 @@ static int convey_run_relay(void)
 	return is_error ? 1 : 0;
 }/*}}}*/
 
-static int convey_run(convey_cli& cli, int argc, char** argv)
+static bool convey_display_received(const char* buf, DWORD bytes, uint64_t session_start)
 {/*{{{*/
-	const uint64_t session_start = GetTickCount64();
-	switch (convey_startup(cli, argc, argv)) {
+	convey_exit_feed(buf, bytes);
+	convey_expect_feed(buf, bytes);
+	const char* wbuf = buf;
+	DWORD wbytes = bytes;
+	std::string hexbuf, tsbuf;
+	if (hex_on) {
+		static size_t hex_offset = 0;
+		convey_hexdump(wbuf, wbytes, hex_offset, hexbuf);
+		wbuf = hexbuf.data();
+		wbytes = static_cast<DWORD>(hexbuf.size());
+	}
+	static convey_stamp_state stamp_state;
+	convey_timestamp mode = convey_timestamp_off;
+	if (timestamps_on) {
+		mode = convey_timestamp_off == conf.timestamp ? convey_timestamp_local : conf.timestamp;
+	}
+	if (convey_timestamp_off != mode || stamp_state.after_cr) {
+		convey_stamp_lines(wbuf, wbytes, stamp_state, tsbuf, mode, session_start,
+			conf.timestamp_iso8601, conf.timestamp_pattern);
+		wbuf = tsbuf.data();
+		wbytes = static_cast<DWORD>(tsbuf.size());
+	} else {
+		stamp_state.at_line_start = '\n' == wbuf[wbytes - 1];
+	}
+	if (!wbytes) {
+		return true;
+	}
+
+	DWORD wb = wbytes, er = 0;
+	bool rc;
+	if (out_is_pipe) {
+		rc = convey_write_pipe(out, wbuf, &wb, e_out, er);
+	} else {
+		rc = WriteFile(out, wbuf, wbytes, &wb, nullptr);
+		er = GetLastError();
+	}
+	if (!rc && !is_error) {
+		convey_error(er);
+	}
+	return rc;
+}/*}}}*/
+
+static convey_session_outcome convey_run_connection(bool reconnecting, uint64_t session_start)
+{/*{{{*/
+	if (reconnecting) {
+		is_error = false;
+		shutting_down = false;
+	}
+	switch (convey_connect(reconnecting)) {
 		case convey_setup_ok:
 			break;
 		case convey_setup_exit_err:
-			return 1;
+			return {1, false};
 		case convey_setup_exit_ok:
-			return 0;
-	}
-
-	if (conf.relay) {
-		return convey_run_relay();
-	}
-
-	if (have_exit && conf.exit_timeout > 0) {
-		uint32_t ms = conf.exit_timeout * 1000;
-		std::thread([ms]() {
-			std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-			if (!exit_matched) {
-				std::cerr << "\r\nconvey: --exit-on timed out\r\n";
-				convey_quit(2);
-			}
-		}).detach();
-	}
-
-	if (!expect_steps.empty() && conf.expect_timeout > 0) {
-		uint32_t ms = conf.expect_timeout * 1000;
-		std::thread([ms]() {
-			std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-			if (!expect_done) {
-				std::cerr << "\r\nconvey: --expect sequence timed out\r\n";
-				convey_quit(2);
-			}
-		}).detach();
-	}
-
-restart:
-	switch (convey_connect(argc, argv)) {
-		case convey_setup_ok:
-			// pass
-			break;
-		case convey_setup_exit_err:
-			return 1;
-		case convey_setup_exit_ok:
-			return 0;
+			return {0, false};
 	}
 
 	if (!conf.bridge && !conf.send_file.empty() && !file_sent) {
@@ -2346,15 +2334,7 @@ restart:
 		b1.join();
 
 		convey_shutdown();
-
-		if (restart_on_exit) {
-			is_error = false;
-			shutting_down = false;
-			is_reconnect = true;
-			goto restart;
-		}
-
-		return 0;
+		return {0, true};
 	}
 
 	std::thread t0([]() {
@@ -2386,7 +2366,7 @@ restart:
 			}
 
 			std::string cmds;
-			bytes = convey_filter_escape(buf, bytes, esc_pending, cmds, conf.escape);
+			bytes = static_cast<DWORD>(convey_filter_escape(buf, bytes, esc_pending, cmds, conf.escape));
 			for (size_t k = 0; k < cmds.size(); ++k) {
 				convey_do_command(cmds[k]);
 			}
@@ -2402,6 +2382,13 @@ restart:
 	stdin_thread = t0.native_handle();
 
 	std::thread t1([session_start]() {
+		auto log = [](const char* buf, DWORD bytes) {
+			convey_log_recv(buf, bytes);
+			return true;
+		};
+		auto display = [session_start](const char* buf, DWORD bytes) {
+			return convey_display_received(buf, bytes, session_start);
+		};
 		while (true) {
 			if (is_error || shutting_down) {
 				return;
@@ -2426,45 +2413,7 @@ restart:
 			}
 
 			if (bytes) {
-				convey_log_recv(buf, bytes);
-				convey_exit_feed(buf, bytes);
-				convey_expect_feed(buf, bytes);
-				const char* wbuf = buf;
-				DWORD wbytes = bytes;
-				std::string hexbuf, tsbuf;
-				if (hex_on) {
-					static size_t hex_offset = 0;
-					convey_hexdump(wbuf, wbytes, hex_offset, hexbuf);
-					wbuf = hexbuf.data();
-					wbytes = (DWORD)hexbuf.size();
-				}
-				static convey_stamp_state stamp_state;
-				convey_timestamp mode = convey_timestamp_off;
-				if (timestamps_on) {
-					mode = convey_timestamp_off == conf.timestamp ? convey_timestamp_local : conf.timestamp;
-				}
-				if (convey_timestamp_off != mode || stamp_state.after_cr) {
-					convey_stamp_lines(wbuf, wbytes, stamp_state, tsbuf, mode, session_start,
-						conf.timestamp_iso8601, conf.timestamp_pattern);
-					wbuf = tsbuf.data();
-					wbytes = (DWORD)tsbuf.size();
-				} else {
-					stamp_state.at_line_start = '\n' == wbuf[wbytes - 1];
-				}
-				if (!wbytes) {
-					continue;
-				}
-				DWORD wb = wbytes;
-				if (out_is_pipe) {
-					rc = convey_write_pipe(out, wbuf, &wb, e_out, er);
-				} else {
-					rc = WriteFile(out, wbuf, wbytes, &wb, nullptr);
-					er = GetLastError();
-				}
-				if (!rc) {
-					if (!is_error) {
-						convey_error(er);
-					}
+				if (!convey_receive_bytes(buf, bytes, log, display)) {
 					convey_console_fail();
 					return;
 				}
@@ -2478,15 +2427,50 @@ restart:
 	t1.join();
 
 	convey_shutdown();
+	return {0, true};
+}/*}}}*/
 
-	if (restart_on_exit) {
-		is_error = false;
-		shutting_down = false;
-		is_reconnect = true;
-		goto restart;
+static int convey_run(convey_cli& cli, int argc, char** argv)
+{/*{{{*/
+	const uint64_t session_start = GetTickCount64();
+	switch (convey_startup(cli, argc, argv)) {
+		case convey_setup_ok:
+			break;
+		case convey_setup_exit_err:
+			return 1;
+		case convey_setup_exit_ok:
+			return 0;
 	}
 
-	return 0;
+	if (conf.relay) {
+		return convey_run_relay();
+	}
+
+	if (have_exit && conf.exit_timeout > 0) {
+		uint32_t ms = conf.exit_timeout * 1000;
+		std::thread([ms]() {
+			std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+			if (!exit_matched) {
+				std::cerr << "\r\nconvey: --exit-on timed out\r\n";
+				convey_quit(2);
+			}
+		}).detach();
+	}
+
+	if (!expect_steps.empty() && conf.expect_timeout > 0) {
+		uint32_t ms = conf.expect_timeout * 1000;
+		std::thread([ms]() {
+			std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+			if (!expect_done) {
+				std::cerr << "\r\nconvey: --expect sequence timed out\r\n";
+				convey_quit(2);
+			}
+		}).detach();
+	}
+
+	return convey_run_sessions(restart_on_exit, [session_start](bool reconnecting) {
+		return convey_run_connection(reconnecting, session_start);
+	});
 }/*}}}*/
 
 int convey_platform_run(convey_cli& cli, int argc, char** argv)
