@@ -1,5 +1,6 @@
 import contextlib
 import errno
+import fcntl
 import os
 from pathlib import Path
 import pty
@@ -20,9 +21,10 @@ EXE = Path(sys.argv.pop(1)).resolve()
 
 
 @contextlib.contextmanager
-def convey(*args, stdin=subprocess.PIPE, cwd=None):
+def convey(*args, stdin=subprocess.PIPE, cwd=None, controlling_terminal=False):
     with subprocess.Popen(
-        [EXE, *args], stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd
+        [EXE, *args], stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd=cwd, preexec_fn=attach_terminal if controlling_terminal else None,
     ) as proc:
         try:
             yield proc
@@ -30,6 +32,11 @@ def convey(*args, stdin=subprocess.PIPE, cwd=None):
             if proc.poll() is None:
                 proc.kill()
             proc.wait(TIMEOUT)
+
+
+def attach_terminal():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
 def tcp_listener(host="127.0.0.1", family=socket.AF_INET):
@@ -201,6 +208,29 @@ class LinuxIntegration(unittest.TestCase):
                 finally:
                     os.close(master)
                     os.close(slave)
+
+    def test_ctrl_c_restores_controlling_terminal_with_no_xterm(self):
+        with tcp_listener() as listener:
+            master, slave = pty.openpty()
+            try:
+                settings = termios.tcgetattr(slave)
+                settings[3] |= termios.ICANON | termios.ISIG
+                settings[6][termios.VINTR] = b"\x03"
+                termios.tcsetattr(slave, termios.TCSANOW, settings)
+                original = termios.tcgetattr(slave)
+                endpoint = f"tcp:127.0.0.1:{listener.getsockname()[1]}"
+                with convey("--no-xterm", endpoint, stdin=slave, controlling_terminal=True) as proc:
+                    with listener.accept()[0] as peer:
+                        self.assert_output(proc.stderr, b"convey: press Ctrl+A then ? for the list of commands\n")
+                        os.write(master, b"A")
+                        self.assert_output(peer, b"A")
+                        os.write(master, b"\x03")
+                        self.assertEqual(proc.wait(TIMEOUT), 128 + signal.SIGINT)
+                        self.assertEqual(read_bytes(peer.fileno(), 1), b"")
+                self.assertEqual(termios.tcgetattr(slave), original)
+            finally:
+                os.close(master)
+                os.close(slave)
 
     def test_unix_listener_owns_only_its_socket_path(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -475,6 +505,27 @@ class LinuxIntegration(unittest.TestCase):
             self.assertEqual(received.replace(b"< ", b""), b"logged\r\nagain\x00\n")
             self.assertEqual(sent.replace(b"> ", b""), b"outgoing")
 
+    def test_custom_timestamps_restore_without_changing_raw_log(self):
+        with tempfile.TemporaryDirectory() as directory, tcp_listener() as listener:
+            log = Path(directory) / "raw.log"
+            endpoint = f"tcp:127.0.0.1:{listener.getsockname()[1]}"
+            with convey("--timestamps=%Y %% local", "--log-recv", str(log), endpoint) as proc:
+                with listener.accept()[0] as peer:
+                    for enabled, text in ((True, b"first"), (False, b"second"), (True, b"third")):
+                        if text != b"first":
+                            send_input(proc, b"\x01t")
+                            state = b"on" if enabled else b"off"
+                            self.assert_output(proc.stderr, b"convey: timestamps " + state + b"\n")
+                        peer.sendall(text + b"\n")
+                        if enabled:
+                            line = read_bytes(proc.stdout.fileno(), len(b"[0000 % local] ") + len(text) + 1)
+                            self.assertRegex(line, rb"^\[\d{4} % local\] " + text + rb"\n$")
+                        else:
+                            self.assert_output(proc.stdout, text + b"\n")
+                    peer.shutdown(socket.SHUT_WR)
+                    self.assertEqual(proc.wait(TIMEOUT), 0)
+            self.assertEqual(log.read_bytes(), b"first\nsecond\nthird\n")
+
     def test_missing_marker_does_not_pass(self):
         for timeout in (False, True):
             with self.subTest(timeout=timeout), tcp_listener() as listener:
@@ -526,6 +577,31 @@ class LinuxIntegration(unittest.TestCase):
                 self.assertEqual(read_bytes(peer.fileno(), 6), b"next\r\n")
                 peer.shutdown(socket.SHUT_WR)
                 self.assertEqual(proc.wait(TIMEOUT), 0)
+
+    def test_menu_file_prompt_can_cancel_then_send_binary_data(self):
+        with tempfile.TemporaryDirectory() as directory, tcp_listener() as listener:
+            path = Path(directory) / "file with spaces"
+            payload = b"binary\x00\xff\r\n"
+            path.write_bytes(payload)
+            endpoint = f"tcp:127.0.0.1:{listener.getsockname()[1]}"
+            master, slave = pty.openpty()
+            try:
+                with convey(endpoint, stdin=slave) as proc, listener.accept()[0] as peer:
+                    self.assert_output(proc.stderr, b"convey: press Ctrl+A then ? for the list of commands\n")
+                    os.write(master, b"\x01x")
+                    self.assert_output(proc.stderr, b"\nsend file: ")
+                    os.write(master, b"\x1b")
+                    self.assert_output(proc.stderr, b"\nconvey: file prompt canceled\n")
+                    os.write(master, b"\x01x")
+                    self.assert_output(proc.stderr, b"\nsend file: ")
+                    os.write(master, os.fsencode(path) + b"\r")
+                    self.assert_output(peer, payload)
+                    os.write(master, b"\x01q")
+                    self.assertEqual(proc.wait(TIMEOUT), 0)
+                    self.assertEqual(read_bytes(peer.fileno(), 1), b"")
+            finally:
+                os.close(master)
+                os.close(slave)
 
     def test_file_send_cancels_on_reconnect(self):
         with tempfile.TemporaryDirectory() as directory, tcp_listener() as listener:
