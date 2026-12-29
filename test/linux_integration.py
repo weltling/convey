@@ -1,7 +1,9 @@
 import contextlib
+import errno
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import signal
 import socket
@@ -30,8 +32,8 @@ def convey(*args, stdin=subprocess.PIPE, cwd=None):
             proc.wait(TIMEOUT)
 
 
-def tcp_listener():
-    listener = socket.create_server(("127.0.0.1", 0))
+def tcp_listener(host="127.0.0.1", family=socket.AF_INET):
+    listener = socket.create_server((host, 0), family=family)
     listener.settimeout(TIMEOUT)
     return listener
 
@@ -64,6 +66,21 @@ def read_bytes(fd, length):
 def send_input(proc, data):
     proc.stdin.write(data)
     proc.stdin.flush()
+
+
+@contextlib.contextmanager
+def connect_tcp(host, port):
+    deadline = time.monotonic() + TIMEOUT
+    while True:
+        try:
+            peer = socket.create_connection((host, port), max(0.01, deadline - time.monotonic()))
+            break
+        except ConnectionRefusedError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+    with peer:
+        yield peer
 
 
 @contextlib.contextmanager
@@ -203,6 +220,19 @@ class LinuxIntegration(unittest.TestCase):
                 self.assertEqual(proc.wait(TIMEOUT), 128 + signal.SIGTERM)
             self.assertFalse(path.exists())
 
+    def test_unix_listener_leaves_replacement_file_on_exit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "peer.sock"
+            original = Path(directory) / "original.sock"
+            with convey(f"unix-listen:{path}") as proc, connect_unix(path) as peer:
+                path.rename(original)
+                path.write_bytes(b"replacement")
+                peer.sendall(b"still connected")
+                self.assert_output(proc.stdout, b"still connected")
+                send_input(proc, b"\x01q")
+                self.assertEqual(proc.wait(TIMEOUT), 0)
+            self.assertEqual(path.read_bytes(), b"replacement")
+
     def test_tcp_listener(self):
         with tcp_listener() as reserved:
             port = reserved.getsockname()[1]
@@ -219,6 +249,61 @@ class LinuxIntegration(unittest.TestCase):
             with peer:
                 peer.sendall(b"ping")
                 self.assertEqual(read_bytes(proc.stdout.fileno(), 4), b"ping")
+            self.assertEqual(proc.wait(TIMEOUT), 0)
+
+    def test_tcp_listener_reconnect_preserves_elapsed_clock_and_raw_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "receive.log"
+            with tcp_listener() as reserved:
+                port = reserved.getsockname()[1]
+            with convey("--reconnect", "--timestamp-mode", "elapsed", "--log-recv", str(log),
+                        f"tcp-listen:{port}") as proc:
+                def elapsed(peer, payload, received):
+                    peer.sendall(payload)
+                    line = read_bytes(proc.stdout.fileno(), len(b"[+00:00:00] ") + len(received))
+                    match = re.fullmatch(rb"\[\+(\d\d):(\d\d):(\d\d)\] " + re.escape(received), line)
+                    self.assertIsNotNone(match, line)
+                    hours, minutes, seconds = map(int, match.groups())
+                    return hours * 3600 + minutes * 60 + seconds
+
+                with connect_tcp("127.0.0.1", port) as first:
+                    time.sleep(2.05)
+                    before = elapsed(first, b"before\r", b"before\r\n")
+                    self.assertGreaterEqual(before, 2)
+
+                with connect_tcp("127.0.0.1", port) as second:
+                    self.assert_output(proc.stderr, b"convey: reconnecting...\nconvey: reconnected\n")
+                    self.assertGreaterEqual(elapsed(second, b"after\n", b"after\n"), before)
+                    send_input(proc, b"\x01q")
+                    self.assertEqual(proc.wait(TIMEOUT), 0)
+            self.assertEqual(log.read_bytes(), b"before\rafter\n")
+
+    def test_ipv6_client_and_listener_round_trip(self):
+        try:
+            listener = tcp_listener("::1", socket.AF_INET6)
+        except OSError as error:
+            if error.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, errno.EPROTONOSUPPORT):
+                self.skipTest("IPv6 loopback is unavailable")
+            raise
+
+        with listener:
+            port = listener.getsockname()[1]
+            with convey(f"tcp:[::1]:{port}") as proc, listener.accept()[0] as peer:
+                send_input(proc, b"client\xff")
+                self.assert_output(peer, b"client\xff")
+                peer.sendall(b"server\x00")
+                self.assert_output(proc.stdout, b"server\x00")
+                peer.shutdown(socket.SHUT_WR)
+                self.assertEqual(proc.wait(TIMEOUT), 0)
+
+        with tcp_listener("::1", socket.AF_INET6) as reserved:
+            port = reserved.getsockname()[1]
+        with convey(f"tcp-listen:{port}") as proc, connect_tcp("::1", port) as peer:
+            send_input(proc, b"listener\x00")
+            self.assert_output(peer, b"listener\x00")
+            peer.sendall(b"peer\xff")
+            self.assert_output(proc.stdout, b"peer\xff")
+            peer.shutdown(socket.SHUT_WR)
             self.assertEqual(proc.wait(TIMEOUT), 0)
 
     def test_raw_relay(self):
