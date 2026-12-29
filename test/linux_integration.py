@@ -61,6 +61,11 @@ def read_bytes(fd, length):
     return bytes(result)
 
 
+def send_input(proc, data):
+    proc.stdin.write(data)
+    proc.stdin.flush()
+
+
 @contextlib.contextmanager
 def connect_unix(path):
     with socket.socket(socket.AF_UNIX) as peer:
@@ -77,6 +82,9 @@ def connect_unix(path):
 
 
 class LinuxIntegration(unittest.TestCase):
+    def assert_output(self, stream, expected):
+        self.assertEqual(read_bytes(stream.fileno(), len(expected)), expected)
+
     def test_tcp_round_trip(self):
         with tcp_listener() as listener:
             port = listener.getsockname()[1]
@@ -270,6 +278,62 @@ class LinuxIntegration(unittest.TestCase):
             self.assertEqual(tx.read_bytes(), b"hello\rgo\r")
             self.assertIn(b"> hello\r", log.read_bytes())
             self.assertIn(b"< READY\r\n", log.read_bytes())
+
+    def test_expect_steps_are_ordered_and_completion_clears_deadline(self):
+        with tcp_listener() as listener:
+            endpoint = f"tcp:127.0.0.1:{listener.getsockname()[1]}"
+            with convey("--expect", "login:", "--reply", r"user\r", "--expect", "Password:",
+                        "--reply", r"secret\x00", "--expect-timeout", "2", endpoint) as proc:
+                with listener.accept()[0] as peer:
+                    peer.sendall(b"Password:\nlo")
+                    self.assert_output(proc.stdout, b"Password:\nlo")
+                    peer.settimeout(0.1)
+                    with self.assertRaises(socket.timeout):
+                        peer.recv(1)
+                    peer.sendall(b"gin:")
+                    self.assert_output(peer, b"user\r")
+                    peer.sendall(b"Password:")
+                    self.assert_output(peer, b"secret\x00")
+                    self.assert_output(proc.stderr, b"convey: expect sequence complete\n")
+                    peer.settimeout(2.1)
+                    with self.assertRaises(socket.timeout):
+                        peer.recv(1)
+                    send_input(proc, b"\x01q")
+                    self.assertEqual(proc.wait(TIMEOUT), 0)
+
+    def test_expect_timeout_after_partial_sequence(self):
+        with tcp_listener() as listener:
+            endpoint = f"tcp:127.0.0.1:{listener.getsockname()[1]}"
+            with convey("--expect", "login:", "--reply", r"user\r", "--expect", "Password:",
+                        "--reply", "secret", "--expect-timeout", "2", endpoint) as proc:
+                with listener.accept()[0] as peer:
+                    peer.sendall(b"login:")
+                    self.assert_output(peer, b"user\r")
+                    peer.sendall(b"Pass")
+                    self.assertEqual(proc.wait(TIMEOUT), 2)
+                    self.assertIn(b"--expect sequence timed out", proc.stderr.read())
+                    self.assertEqual(read_bytes(peer.fileno(), 1), b"")
+
+    def test_read_only_blocks_all_send_paths_but_matches_prompts(self):
+        with tempfile.TemporaryDirectory() as directory, tcp_listener() as listener:
+            path = Path(directory) / "upload"
+            path.write_bytes(b"file")
+            tx = Path(directory) / "outgoing.log"
+            endpoint = f"tcp:127.0.0.1:{listener.getsockname()[1]}"
+            with convey("--read-only", "--send-file", str(path), "--send-init", "init",
+                        "--expect", "prompt>", "--reply", "reply", "--log-send", str(tx),
+                        endpoint) as proc, listener.accept()[0] as peer:
+                blocked = b"convey: cannot send a file in read only mode\n"
+                self.assert_output(proc.stderr, blocked)
+                send_input(proc, b"typed\x01x")
+                self.assert_output(proc.stderr, blocked)
+                peer.sendall(b"prompt>")
+                self.assert_output(proc.stderr, b"convey: expect sequence complete\n")
+                self.assert_output(proc.stdout, b"prompt>")
+                send_input(proc, b"\x01q")
+                self.assertEqual(proc.wait(TIMEOUT), 0)
+                self.assertEqual(read_bytes(peer.fileno(), 1), b"")
+            self.assertEqual(tx.read_bytes(), b"")
 
     def test_missing_marker_does_not_pass(self):
         for timeout in (False, True):
