@@ -18,9 +18,9 @@ EXE = Path(sys.argv.pop(1)).resolve()
 
 
 @contextlib.contextmanager
-def convey(*args, stdin=subprocess.PIPE):
+def convey(*args, stdin=subprocess.PIPE, cwd=None):
     with subprocess.Popen(
-        [EXE, *args], stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        [EXE, *args], stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd
     ) as proc:
         try:
             yield proc
@@ -334,6 +334,61 @@ class LinuxIntegration(unittest.TestCase):
                 self.assertEqual(proc.wait(TIMEOUT), 0)
                 self.assertEqual(read_bytes(peer.fileno(), 1), b"")
             self.assertEqual(tx.read_bytes(), b"")
+
+    def test_log_alias_conflict_leaves_existing_bytes_intact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "session.log"
+            alias = Path(directory) / "alias.log"
+            log.write_bytes(b"previous session\n")
+            os.link(log, alias)
+            with convey("--log", str(log), "--log-recv", str(alias), "tcp:127.0.0.1:1") as proc:
+                _, err = proc.communicate(timeout=TIMEOUT)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(b"log options must each use a different file", err)
+            self.assertEqual(log.read_bytes(), b"previous session\n")
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and Path("/dev/full").exists(), "requires /dev/full")
+    def test_receive_log_write_failure_stops_even_with_reconnect(self):
+        with tcp_listener() as listener:
+            endpoint = f"tcp:127.0.0.1:{listener.getsockname()[1]}"
+            with convey("--reconnect", "--log-recv", "/dev/full", endpoint) as proc:
+                with listener.accept()[0] as peer:
+                    peer.sendall(b"must be logged")
+                    out, err = proc.communicate(timeout=TIMEOUT)
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertEqual(out, b"")
+                    self.assertIn(b"write receive log", err)
+                    self.assertNotIn(b"reconnecting", err)
+
+    def test_runtime_logging_creates_a_log_and_preserves_it_across_toggles(self):
+        with tempfile.TemporaryDirectory() as directory, tcp_listener() as listener:
+            endpoint = f"tcp:127.0.0.1:{listener.getsockname()[1]}"
+            with convey(endpoint, cwd=directory) as proc, listener.accept()[0] as peer:
+                peer.sendall(b"before\n")
+                self.assert_output(proc.stdout, b"before\n")
+                send_input(proc, b"\x01l")
+                notice = b"convey: logging to convey-00000000-000000.log\n"
+                self.assertRegex(read_bytes(proc.stderr.fileno(), len(notice)),
+                                 rb"^convey: logging to convey-\d{8}-\d{6}\.log\n$")
+
+                for state, data in ((None, b"logged\r\n"), (b"off", b"hidden\n"), (b"on", b"again\x00\n")):
+                    if state:
+                        send_input(proc, b"\x01l")
+                        self.assert_output(proc.stderr, b"convey: logging " + state + b"\n")
+                    peer.sendall(data)
+                    self.assert_output(proc.stdout, data)
+                send_input(proc, b"outgoing")
+                self.assert_output(peer, b"outgoing")
+                peer.shutdown(socket.SHUT_WR)
+                self.assertEqual(proc.wait(TIMEOUT), 0)
+            logs = list(Path(directory).glob("convey-*.log"))
+            self.assertEqual(len(logs), 1)
+            data = logs[0].read_bytes()
+            self.assertTrue(data.startswith(b"< "))
+            received, marker, sent = data.partition(b"> ")
+            self.assertEqual(marker, b"> ")
+            self.assertEqual(received.replace(b"< ", b""), b"logged\r\nagain\x00\n")
+            self.assertEqual(sent.replace(b"> ", b""), b"outgoing")
 
     def test_missing_marker_does_not_pass(self):
         for timeout in (False, True):
