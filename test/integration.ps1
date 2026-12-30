@@ -1,4 +1,7 @@
 #Requires -Version 5
+# Copyright (c) 2019-2027 Anatol Belski
+# SPDX-License-Identifier: BSD-2-Clause
+
 # Integration tests for convey.
 # Drives the real convey.exe over loopback and checks byte round-trips.
 [CmdletBinding()]

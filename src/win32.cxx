@@ -1,5 +1,6 @@
 /*
- * Copyright (c) 2019-2026 Anatol Belski
+ * SPDX-License-Identifier: BSD-2-Clause
+ * Copyright (c) 2019-2027 Anatol Belski
  * All rights reserved.
  *
  * Author: Anatol Belski <ab@php.net>

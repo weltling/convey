@@ -1,3 +1,6 @@
+# Copyright (c) 2019-2027 Anatol Belski
+# SPDX-License-Identifier: BSD-2-Clause
+
 import contextlib
 import errno
 import fcntl

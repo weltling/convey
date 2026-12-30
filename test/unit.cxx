@@ -1,3 +1,6 @@
+// Copyright (c) 2019-2027 Anatol Belski
+// SPDX-License-Identifier: BSD-2-Clause
+
 // Exercise the shared session helpers and the Win32 configuration directly.
 #define CONVEY_UNIT_TEST
 #include "win32.cxx"

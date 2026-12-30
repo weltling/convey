@@ -1,3 +1,6 @@
+// Copyright (c) 2019-2027 Anatol Belski
+// SPDX-License-Identifier: BSD-2-Clause
+
 #ifndef CONVEY_POSIX_SERIAL_H
 #define CONVEY_POSIX_SERIAL_H
 
