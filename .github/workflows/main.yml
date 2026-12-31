@@ -50,3 +50,5 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build and test Linux
         run: make test
+      - name: Build and test Linux with sanitizers
+        run: make test-with-sanitizers
