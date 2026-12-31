@@ -19,7 +19,7 @@ Convey is distributed under the BSD 2-clause license.
 
 ## Linux
 
-Run `make` in a Linux checkout, including under WSL 2, with a C++17 compiler and GNU Make. Run `make test` with Python 3. For a static build, use `make -B STATIC=1` with a toolchain that provides static libraries.
+Run `make` in a Linux checkout, including under WSL 2, with a C++17 compiler and GNU Make. Run `make unit` for unit tests or `make test` for both unit and integration tests. Integration tests require Python 3. For a static build, use `make -B STATIC=1` with a toolchain that provides static libraries.
 
 ```sh
 ./convey --reconnect --log-recv boot.log tcp:127.0.0.1:4445
