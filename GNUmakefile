@@ -11,7 +11,7 @@ ifeq ($(STATIC),1)
 LDFLAGS += -static
 endif
 
-.PHONY: all test test-with-sanitizers clean FORCE
+.PHONY: all unit test test-integration test-with-sanitizers clean FORCE
 
 all: convey
 
@@ -23,7 +23,13 @@ config.h: version.mk FORCE
 
 FORCE:
 
-test: convey
+unit:
+	$(CXX) $(CPPFLAGS) -I. -Isrc $(CXXFLAGS) -std=c++17 $(LDFLAGS) -o convey_unit test/unit_shared.cxx $(LDLIBS)
+	./convey_unit
+
+test: unit test-integration
+
+test-integration: convey
 	python3 test/linux_integration.py ./convey
 
 test-with-sanitizers:
@@ -32,4 +38,4 @@ test-with-sanitizers:
 	$(MAKE) -B test CXXFLAGS="$(SANITIZER_CXXFLAGS)"
 
 clean:
-	rm -f convey config.h
+	rm -f convey convey_unit config.h
