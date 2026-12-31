@@ -10,16 +10,36 @@ on:
 
 jobs:
   build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix:
-        arch: [x86, amd64, amd64_arm64]
-    runs-on: windows-2022
+        include:
+          - name: Windows x86
+            runner: windows-2022
+            arch: x86
+          - name: Windows amd64
+            runner: windows-2022
+            arch: amd64
+            tests: standard
+          - name: Windows arm64
+            runner: windows-2022
+            arch: amd64_arm64
+          - name: Linux
+            runner: ubuntu-24.04
+            tests: standard
+          - name: Linux with sanitizers
+            runner: ubuntu-24.04
+            tests: sanitizers
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
         with:
           arch: ${{ matrix.arch }}
       - name: Prepare environment vars
+        if: runner.os == 'Windows'
         shell: powershell
         run: |
           echo ("GITHUB_SHA_SHORT=" + $env:GITHUB_SHA.substring(0, 7)) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append 
@@ -28,15 +48,19 @@ jobs:
           $target_arch = "${{ matrix.arch }}" -Replace ".*_"
           echo ("TARGET_ARCH=" + $target_arch) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append 
       - name: Compile convey
+        if: runner.os == 'Windows'
         run: nmake
       - name: Run unit tests
-        if: matrix.arch == 'amd64'
-        run: nmake unit
+        if: matrix.tests == 'standard'
+        run: ${{ runner.os == 'Windows' && 'nmake unit' || 'make unit' }}
       - name: Run integration tests
-        if: matrix.arch == 'amd64'
-        shell: pwsh
-        run: ./test/integration.ps1 -Convey ./convey.exe
+        if: matrix.tests == 'standard'
+        run: ${{ runner.os == 'Windows' && './test/integration.ps1 -Convey ./convey.exe' || 'make test-integration' }}
+      - name: Run unit and integration tests with sanitizers
+        if: matrix.tests == 'sanitizers'
+        run: make test-with-sanitizers
       - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
         with:
           name: convey-${{ env.CONVEY_VERSION }}-${{ env.TARGET_ARCH }}-${{ env.GITHUB_SHA_SHORT }}
           path: |
@@ -44,11 +68,3 @@ jobs:
             convey.pdb
             LICENSE
             README.md 
-  linux:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build and test Linux
-        run: make test
-      - name: Build and test Linux with sanitizers
-        run: make test-with-sanitizers
